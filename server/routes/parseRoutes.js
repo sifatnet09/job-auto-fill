@@ -23,22 +23,25 @@ router.post('/pdf', Auth.verifyToken, upload.single('pdf'), async (req, res) => 
 
     const customApiKey = req.body.geminiApiKey || req.headers['x-gemini-key'] || '';
     const ocrText = req.body.ocrText || '';
+    const jobCategory = String(req.body.jobCategory || 'All Job Pdf').trim() || 'All Job Pdf';
     const autoSave = req.body.autoSave !== 'false';
 
-    console.log(`Processing uploaded PDF: "${req.file.originalname}" (${req.file.size} bytes)...`);
+    console.log(`Processing uploaded PDF [${jobCategory}]: "${req.file.originalname}" (${req.file.size} bytes)...`);
 
     // Step 1: Extract text and embedded page images
     const pdfData = ocrText ? { text: ocrText, images: [] } : await PdfService.processPdf(req.file.buffer);
 
-    // Step 2: Use Gemini API with OCR fallback
+    // Step 2: Use Gemini API with isolated category OCR fallback
     const extractedData = await GeminiService.extractProfile(
       req.file.buffer,
       pdfData.images,
       pdfData.text,
-      customApiKey
+      customApiKey,
+      jobCategory
     );
 
     extractedData.sourceFile = req.file.originalname;
+    extractedData.jobCategory = jobCategory;
 
     // Step 3: If autoSave is true, save directly into customer database
     let savedCustomer = null;

@@ -1,6 +1,18 @@
 /**
- * Cloudflare Worker PDF Text/Image Extractor + Gemini AI & Full Rule-Based Teletalk Parser
+ * Cloudflare Worker PDF Text/Image Extractor + Category-Isolated Parser Dispatcher
  */
+import { parseAllJobPdf } from './parsers/allJobParser.js';
+import { parseArmyJobPdf } from './parsers/armyJobParser.js';
+import { parseNavyJobPdf } from './parsers/navyJobParser.js';
+import { parseAirForceJobPdf } from './parsers/airForceJobParser.js';
+
+export function parseByJobCategory(text, jobCategory = 'All Job Pdf') {
+  const cat = String(jobCategory || 'All Job Pdf').toLowerCase();
+  if (cat.includes('army')) return parseArmyJobPdf(text);
+  if (cat.includes('navy')) return parseNavyJobPdf(text);
+  if (cat.includes('air')) return parseAirForceJobPdf(text);
+  return parseAllJobPdf(text);
+}
 
 function bytesToBase64(uint8) {
   let binary = '';
@@ -141,7 +153,7 @@ export async function extractTextFromPdfStream(uint8) {
   return chunks.join('\n').replace(/[ \t]+/g, ' ').trim();
 }
 
-export async function extractProfileFromPdf(pdfBytes, customApiKey = '', env = {}, ocrTextOverride = '') {
+export async function extractProfileFromPdf(pdfBytes, customApiKey = '', env = {}, ocrTextOverride = '', jobCategory = 'All Job Pdf') {
   const cleanOverride = String(ocrTextOverride || '').trim();
   const images = cleanOverride ? [] : extractEmbeddedImages(pdfBytes);
   const rawText = cleanOverride || (await extractTextFromPdfStream(pdfBytes));
@@ -154,6 +166,7 @@ export async function extractProfileFromPdf(pdfBytes, customApiKey = '', env = {
       if (geminiData && geminiData.applicantName) {
         return {
           ...geminiData,
+          jobCategory,
           extractionMethod: 'gemini-ai',
           detectedImagesCount: images.length,
           needsClientOcr: false
@@ -164,12 +177,13 @@ export async function extractProfileFromPdf(pdfBytes, customApiKey = '', env = {
     }
   }
 
-  const parsed = parseFallback(rawText);
+  const parsed = parseByJobCategory(rawText, jobCategory);
   const hasUsefulData = Boolean(parsed.applicantName || parsed.mobile || parsed.nid);
   const needsClientOcr = !cleanOverride && (!hasUsefulData || rawText.trim().length < 40);
 
   return {
     ...parsed,
+    jobCategory,
     extractionMethod: cleanOverride ? 'browser-ocr' : 'rule-based-worker',
     detectedImagesCount: images.length,
     needsClientOcr,

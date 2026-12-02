@@ -126,12 +126,13 @@ export const API = {
     return this.request(`/api/customers/${encodeURIComponent(id)}/files/${encodeURIComponent(fileId)}`, { method: 'DELETE' });
   },
 
-  parsePdf(file, geminiApiKey = '', autoSave = false, ocrText = '') {
+  parsePdf(file, geminiApiKey = '', autoSave = false, ocrText = '', jobCategory = 'All Job Pdf') {
     const formData = new FormData();
     if (file) formData.append('pdf', file);
     formData.append('autoSave', String(autoSave));
     if (geminiApiKey) formData.append('geminiApiKey', geminiApiKey);
     if (ocrText) formData.append('ocrText', ocrText);
+    if (jobCategory) formData.append('jobCategory', jobCategory);
     return this.request('/api/parse/pdf', { method: 'POST', body: formData });
   },
 

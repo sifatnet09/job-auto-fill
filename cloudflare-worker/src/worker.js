@@ -328,12 +328,14 @@ export default {
         }
 
         const autoSave = form.get('autoSave') !== 'false';
+        const jobCategory = String(form.get('jobCategory') || 'All Job Pdf').trim() || 'All Job Pdf';
         const customKey = String(form.get('geminiApiKey') || request.headers.get('X-Gemini-Key') || '');
         const bytes = file && typeof file !== 'string' ? new Uint8Array(await file.arrayBuffer()) : new Uint8Array();
         const fileName = (file && typeof file !== 'string' && file.name) ? file.name : 'application.pdf';
 
-        const extracted = await extractProfileFromPdf(bytes, customKey, env, ocrText);
+        const extracted = await extractProfileFromPdf(bytes, customKey, env, ocrText, jobCategory);
         extracted.sourceFile = fileName;
+        extracted.jobCategory = jobCategory;
 
         let savedCustomer = null;
         if (autoSave) {

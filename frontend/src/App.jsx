@@ -3,7 +3,10 @@ import { API } from './services/api.js';
 import LoginView from './components/LoginView.jsx';
 import Sidebar from './components/Sidebar.jsx';
 import DashboardView from './components/DashboardView.jsx';
-import PdfParserView from './components/PdfParserView.jsx';
+import AllJobPdfView from './components/AllJobPdfView.jsx';
+import ArmyJobPdfView from './components/ArmyJobPdfView.jsx';
+import NavyJobPdfView from './components/NavyJobPdfView.jsx';
+import AirForceJobPdfView from './components/AirForceJobPdfView.jsx';
 import CustomersView from './components/CustomersView.jsx';
 import CustomerModal from './components/CustomerModal.jsx';
 import ApiKeysView from './components/ApiKeysView.jsx';
@@ -206,14 +209,29 @@ export default function App() {
           />
         )}
 
-        {PDF_PARSER_VIEWS[activeView] && (
-          <PdfParserView
-            key={activeView}
-            viewId={activeView}
-            jobCategory={PDF_PARSER_VIEWS[activeView].jobCategory}
-            pageTitle={PDF_PARSER_VIEWS[activeView].pageTitle}
-            pageSubtitle={PDF_PARSER_VIEWS[activeView].pageSubtitle}
-            dropHint={PDF_PARSER_VIEWS[activeView].dropHint}
+        {activeView === 'view-parse' && (
+          <AllJobPdfView
+            showToast={showToast}
+            onSaved={() => switchView('view-customers')}
+          />
+        )}
+
+        {activeView === 'view-army-job' && (
+          <ArmyJobPdfView
+            showToast={showToast}
+            onSaved={() => switchView('view-customers')}
+          />
+        )}
+
+        {activeView === 'view-navy-job' && (
+          <NavyJobPdfView
+            showToast={showToast}
+            onSaved={() => switchView('view-customers')}
+          />
+        )}
+
+        {activeView === 'view-air-force-job' && (
+          <AirForceJobPdfView
             showToast={showToast}
             onSaved={() => switchView('view-customers')}
           />

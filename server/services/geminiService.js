@@ -2,19 +2,26 @@
  * Gemini API & Tesseract OCR Service for Bangladeshi Government Job Application PDFs
  */
 const PdfService = require('./pdfService');
+const { parseAllJobPdf } = require('./parsers/allJobParser');
+const { parseArmyJobPdf } = require('./parsers/armyJobParser');
+const { parseNavyJobPdf } = require('./parsers/navyJobParser');
+const { parseAirForceJobPdf } = require('./parsers/airForceJobParser');
 
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-1.5-flash';
 
 const GeminiService = {
+  parseByJobCategory(text, jobCategory = 'All Job Pdf') {
+    const cat = String(jobCategory || 'All Job Pdf').toLowerCase();
+    if (cat.includes('army')) return parseArmyJobPdf(text);
+    if (cat.includes('navy')) return parseNavyJobPdf(text);
+    if (cat.includes('air')) return parseAirForceJobPdf(text);
+    return parseAllJobPdf(text);
+  },
+
   /**
-   * Main parsing entry point: Uses Gemini API if key exists, otherwise runs local Tesseract OCR + Rule-Based Parser
-   * @param {Buffer} pdfBuffer 
-   * @param {Array<{ buffer: Buffer, base64: string, mimeType: string }>} images 
-   * @param {string} rawText 
-   * @param {string} customApiKey 
-   * @returns {Promise<object>} Structured customer profile
+   * Main parsing entry point: Uses Gemini API if key exists, otherwise runs local Tesseract OCR + Category-Isolated Parser
    */
-  async extractProfile(pdfBuffer, images = [], rawText = '', customApiKey = '') {
+  async extractProfile(pdfBuffer, images = [], rawText = '', customApiKey = '', jobCategory = 'All Job Pdf') {
     const apiKey = customApiKey || process.env.GEMINI_API_KEY || '';
 
     if (apiKey) {
@@ -25,6 +32,7 @@ const GeminiService = {
           console.log('Gemini extraction succeeded for:', geminiResult.applicantName);
           return {
             ...geminiResult,
+            jobCategory,
             extractionMethod: 'gemini-ai'
           };
         }
@@ -32,7 +40,7 @@ const GeminiService = {
         console.warn('Gemini API call failed, falling back to local OCR parser:', err.message);
       }
     } else {
-      console.log('No Gemini API key supplied; utilizing local Tesseract OCR + Rule-Based parser.');
+      console.log(`No Gemini API key supplied; utilizing isolated [${jobCategory}] OCR + Rule-Based parser.`);
     }
 
     // Fallback: if PDF had no selectable text (scanned image PDF), run Tesseract OCR locally
@@ -45,9 +53,10 @@ const GeminiService = {
       }
     }
 
-    const fallbackResult = this.parseFallback(textToParse);
+    const fallbackResult = this.parseByJobCategory(textToParse, jobCategory);
     return {
       ...fallbackResult,
+      jobCategory,
       extractionMethod: images.length > 0 && (!rawText || rawText.trim().length < 40)
         ? 'tesseract-ocr'
         : 'rule-based-ocr'
