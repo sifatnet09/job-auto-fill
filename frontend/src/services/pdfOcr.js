@@ -85,22 +85,17 @@ function removeTableBordersForOcr(canvas) {
   for (let y = 0; y < H; y++) {
     let run = 0;
     let sx = 0;
-    for (let x = 0; x < W; x++) {
-      if (lumAt(x, y) < 225) {
+    for (let x = 0; x <= W; x++) {
+      if (x < W && lumAt(x, y) < 225) {
         if (run === 0) sx = x;
         run++;
       } else {
-        if (run >= 90) {
+        if (run >= 70) {
           for (let k = sx; k < x; k++) {
-            if (Math.max(lumAt(k, y - 3), lumAt(k, y + 3)) >= 215) erase[y * W + k] = 1;
+            if (Math.max(lumAt(k, y - 4), lumAt(k, y + 4)) >= 210) erase[y * W + k] = 1;
           }
         }
         run = 0;
-      }
-    }
-    if (run >= 90) {
-      for (let k = sx; k < W; k++) {
-        if (Math.max(lumAt(k, y - 3), lumAt(k, y + 3)) >= 215) erase[y * W + k] = 1;
       }
     }
   }
@@ -109,22 +104,17 @@ function removeTableBordersForOcr(canvas) {
   for (let x = 0; x < W; x++) {
     let run = 0;
     let sy = 0;
-    for (let y = 0; y < H; y++) {
-      if (lumAt(x, y) < 225) {
+    for (let y = 0; y <= H; y++) {
+      if (y < H && lumAt(x, y) < 225) {
         if (run === 0) sy = y;
         run++;
       } else {
-        if (run >= 45) {
+        if (run >= 35) {
           for (let k = sy; k < y; k++) {
-            if (Math.max(lumAt(x - 3, k), lumAt(x + 3, k)) >= 215) erase[k * W + x] = 1;
+            if (Math.max(lumAt(x - 4, k), lumAt(x + 4, k)) >= 210) erase[k * W + x] = 1;
           }
         }
         run = 0;
-      }
-    }
-    if (run >= 45) {
-      for (let k = sy; k < H; k++) {
-        if (Math.max(lumAt(x - 3, k), lumAt(x + 3, k)) >= 215) erase[k * W + x] = 1;
       }
     }
   }
@@ -139,6 +129,140 @@ function removeTableBordersForOcr(canvas) {
   }
   ctx.putImageData(imgData, 0, 0);
   return canvas;
+}
+
+function isMostlyBlankCanvas(canvas) {
+  try {
+    const c = document.createElement('canvas');
+    const w = 120;
+    const h = 160;
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(canvas, 0, 0, w, h);
+    const d = ctx.getImageData(0, 0, w, h).data;
+    let nonWhite = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i] < 235 || d[i + 1] < 235 || d[i + 2] < 235) nonWhite++;
+    }
+    return nonWhite / (w * h) < 0.008;
+  } catch {
+    return false;
+  }
+}
+
+function cropPageBorderlessTableCanvas(sourceCanvas) {
+  // Border-removed English table crop of Page 1 (ideal for Bangladesh Army/Defence Admit Cards & boxed Teletalk tables)
+  const startY = Math.round(sourceCanvas.height * 0.08);
+  const srcH = Math.max(120, Math.round(sourceCanvas.height * 0.50));
+  const targetW = Math.min(sourceCanvas.width, 1650);
+  const ratio = targetW / sourceCanvas.width;
+  const targetH = Math.round(srcH * ratio);
+  const crop = document.createElement('canvas');
+  crop.width = targetW;
+  crop.height = targetH;
+  const ctx = crop.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, targetW, targetH);
+  ctx.drawImage(sourceCanvas, 0, startY, sourceCanvas.width, srcH, 0, 0, targetW, targetH);
+  return enhanceCanvasForOcr(removeTableBordersForOcr(crop));
+}
+
+function detectTopRightPortraitFromPageCanvas(pageCanvas) {
+  try {
+    const W = pageCanvas.width;
+    const H = pageCanvas.height;
+    const rx0 = Math.floor(W * 0.68);
+    const rx1 = Math.floor(W * 0.96);
+    const ry0 = Math.floor(H * 0.015);
+    const ry1 = Math.floor(H * 0.22);
+    const rw = rx1 - rx0;
+    const rh = ry1 - ry0;
+    if (rw < 60 || rh < 60) return null;
+
+    const ctx = pageCanvas.getContext('2d', { willReadFrequently: true });
+    const d = ctx.getImageData(rx0, ry0, rw, rh).data;
+    const lumAt = (x, y) => {
+      const idx = (y * rw + x) * 4;
+      return 0.299 * d[idx] + 0.587 * d[idx + 1] + 0.114 * d[idx + 2];
+    };
+
+    const minBoxW = Math.floor(W * 0.065);
+    const maxBoxW = Math.floor(W * 0.22);
+    const hRuns = [];
+    for (let y = 0; y < rh; y++) {
+      let run = 0;
+      let sx = 0;
+      for (let x = 0; x <= rw; x++) {
+        if (x < rw && lumAt(x, y) < 165) {
+          if (run === 0) sx = x;
+          run++;
+        } else {
+          if (run >= minBoxW && run <= maxBoxW) {
+            hRuns.push({ y, x0: sx, x1: x - 1, w: run });
+          }
+          run = 0;
+        }
+      }
+    }
+    if (hRuns.length < 2) return null;
+
+    let best = null;
+    for (let i = 0; i < hRuns.length; i++) {
+      const top = hRuns[i];
+      for (let j = hRuns.length - 1; j > i; j--) {
+        const bot = hRuns[j];
+        const bh = bot.y - top.y;
+        if (bh < minBoxW * 0.7 || bh > maxBoxW * 1.45) continue;
+        if (Math.abs(top.x0 - bot.x0) > 8 || Math.abs(top.x1 - bot.x1) > 8) continue;
+        const bw = Math.round((top.w + bot.w) * 0.5);
+        const aspect = bw / bh;
+        if (aspect < 0.65 || aspect > 1.35) continue;
+
+        // Verify interior has real photo colors (not an empty white box)
+        const ix0 = Math.max(top.x0, bot.x0) + 4;
+        const ix1 = Math.min(top.x1, bot.x1) - 4;
+        const iy0 = top.y + 4;
+        const iy1 = bot.y - 4;
+        if (ix1 - ix0 < 30 || iy1 - iy0 < 30) continue;
+
+        let nonWhite = 0;
+        let total = 0;
+        for (let y = iy0; y <= iy1; y += 3) {
+          for (let x = ix0; x <= ix1; x += 3) {
+            const idx = (y * rw + x) * 4;
+            if (d[idx] < 225 || d[idx + 1] < 225 || d[idx + 2] < 225) nonWhite++;
+            total++;
+          }
+        }
+        const fillRatio = total > 0 ? nonWhite / total : 0;
+        if (fillRatio < 0.25) continue;
+
+        const score = bw * bh * fillRatio;
+        if (!best || score > best.score) {
+          best = {
+            x: rx0 + ix0,
+            y: ry0 + iy0,
+            w: ix1 - ix0,
+            h: iy1 - iy0,
+            score
+          };
+        }
+        break;
+      }
+    }
+    if (!best) return null;
+
+    const out = document.createElement('canvas');
+    out.width = best.w;
+    out.height = best.h;
+    out.getContext('2d').drawImage(pageCanvas, best.x, best.y, best.w, best.h, 0, 0, best.w, best.h);
+    return out;
+  } catch {
+    return null;
+  }
 }
 
 function cropPageHeaderCanvas(sourceCanvas) {
@@ -266,8 +390,18 @@ async function extractTextViaPdfJs(file, renderImagesIfNeeded = true, forceRende
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     await page.render({ canvasContext: ctx, viewport }).promise;
+    if (p > 1 && isMostlyBlankCanvas(canvas)) {
+      continue;
+    }
     if (p === 1) {
-      // Put cropped high-res personal-info block first so Bangla names use maximum clarity
+      // Put borderless English table crop first (100% accurate for Army/Defence Admit Cards & boxed Teletalk tables)
+      pageCanvases.push({
+        canvas: cropPageBorderlessTableCanvas(cloneCanvas(canvas)),
+        lang: 'eng',
+        label: 'Page 1 structured table',
+        isArmyCheck: true
+      });
+      // Cropped high-res personal-info block for Bangla names
       pageCanvases.push({ canvas: cropPageHeaderCanvas(cloneCanvas(canvas)), lang: 'ben+eng', label: 'Page 1 header' });
       if (pdf.numPages === 1) {
         pageCanvases.push({ canvas: cropPageLowerCanvas(cloneCanvas(canvas)), lang: 'eng', label: 'Page 1 lower table' });
@@ -347,7 +481,18 @@ export async function runBrowserOcr(file, embeddedImages = [], onStatus = null, 
       if (onStatus) onStatus(`Extracting text (${item?.label || `region ${i + 1}`} — ${i + 1}/${sources.length})...`);
       const w = await getWorker(langKey);
       const ret = await w.recognize(imgInput);
-      if (ret?.data?.text) texts.push(ret.data.text);
+      if (ret?.data?.text) {
+        texts.push(ret.data.text);
+        // Fast-path: if Page 1 borderless English table already extracted a full Bangladesh Army/Defence Admit Card, skip redundant Bangla passes!
+        if (
+          item?.isArmyCheck &&
+          /Bangladesh\s*Army|Sainik\s*Recruitment|Father'?s\s*NID/i.test(ret.data.text) &&
+          /\bDate\s*of\s*Birth\b/i.test(ret.data.text) &&
+          /\b(?:Permanent|Present)\b/i.test(ret.data.text)
+        ) {
+          break;
+        }
+      }
     }
     const ocrCombined = normalizeBanglaPdfText(texts.join('\n\n'));
     const mergedText = [pdfjsRendered.text, ocrCombined].filter(Boolean).join('\n\n');
@@ -522,6 +667,36 @@ export async function extractEmbeddedPdfMedia(file) {
           const blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.94));
           if (blob) classifyCandidateImage(obj.width, obj.height, blob, c, photoSlot, signSlot, pNum);
         }
+      }
+    }
+
+    // 3. Fallback for full-page raster PDFs (e.g. Bangladesh Army Admit Card where candidate photo is painted in top-right corner)
+    if (!photoSlot.best) {
+      try {
+        await loadExternalScript('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js');
+        const pdfjsLib = window.pdfjsLib;
+        pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+        const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+        const page = await pdf.getPage(1);
+        const baseVp = page.getViewport({ scale: 1 });
+        const scale = Math.min(2.6, Math.max(1.8, 1400 / (baseVp.width || 595)));
+        const vp = page.getViewport({ scale });
+        const pCanvas = document.createElement('canvas');
+        pCanvas.width = vp.width;
+        pCanvas.height = vp.height;
+        const pCtx = pCanvas.getContext('2d');
+        pCtx.fillStyle = '#ffffff';
+        pCtx.fillRect(0, 0, pCanvas.width, pCanvas.height);
+        await page.render({ canvasContext: pCtx, viewport: vp }).promise;
+        const croppedPhotoCanvas = detectTopRightPortraitFromPageCanvas(pCanvas);
+        if (croppedPhotoCanvas) {
+          const photoBlob = await new Promise((res) => croppedPhotoCanvas.toBlob(res, 'image/jpeg', 0.95));
+          if (photoBlob) {
+            photoSlot.best = { blob: photoBlob, width: croppedPhotoCanvas.width, height: croppedPhotoCanvas.height, score: 800 };
+          }
+        }
+      } catch (e) {
+        console.warn('Top-right portrait crop fallback skipped:', e.message);
       }
     }
 

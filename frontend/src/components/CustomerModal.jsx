@@ -16,11 +16,25 @@ function emptyCustomerForm() {
     gender: 'Male',
     religion: 'Islam',
     nid: '',
+    birthReg: '',
     email: '',
     mobile: '',
     maritalStatus: 'Single',
     spouseName: '',
     quota: 'Not Applicable',
+    postName: '',
+    userId: '',
+    rollNo: '',
+    examCenter: '',
+    examDate: '',
+    fatherStatus: '',
+    fatherNid: '',
+    fatherPassport: '',
+    motherStatus: '',
+    motherNid: '',
+    motherPassport: '',
+    height: '',
+    weight: '',
     presentAddress: { careOf: '', village: '', district: '', upazila: '', postOffice: '', postCode: '' },
     ssc: { examination: '', board: '', roll: '', group: '', result: '', passingYear: '' },
     hsc: { examination: '', board: '', roll: '', group: '', result: '', passingYear: '' },
@@ -56,11 +70,25 @@ export default function CustomerModal({ customerId, initialCustomer = null, isOp
       gender: c.gender || 'Male',
       religion: c.religion || 'Islam',
       nid: c.nid || '',
+      birthReg: c.birthReg || '',
       email: c.email || '',
       mobile: c.mobile || '',
       maritalStatus: c.maritalStatus || 'Single',
       spouseName: c.spouseName || '',
       quota: c.quota || 'Not Applicable',
+      postName: c.postName || '',
+      userId: c.userId || '',
+      rollNo: c.rollNo || '',
+      examCenter: c.examCenter || '',
+      examDate: c.examDate || '',
+      fatherStatus: c.fatherStatus || '',
+      fatherNid: c.fatherNid || '',
+      fatherPassport: c.fatherPassport || '',
+      motherStatus: c.motherStatus || '',
+      motherNid: c.motherNid || '',
+      motherPassport: c.motherPassport || '',
+      height: c.height || '',
+      weight: c.weight || '',
       presentAddress: { careOf: '', village: '', district: '', upazila: '', postOffice: '', postCode: '', ...(c.presentAddress || {}) },
       ssc: { examination: '', board: '', roll: '', group: '', result: '', passingYear: '', ...(c.education?.ssc || {}) },
       hsc: { examination: '', board: '', roll: '', group: '', result: '', passingYear: '', ...(c.education?.hsc || {}) },
@@ -125,12 +153,26 @@ export default function CustomerModal({ customerId, initialCustomer = null, isOp
       gender: form.gender,
       religion: form.religion,
       nid: form.nid.trim(),
+      birthReg: (form.birthReg || '').trim(),
       email: form.email.trim(),
       mobile: form.mobile.trim(),
       maritalStatus: form.maritalStatus,
       spouseName: form.spouseName.trim(),
       quota: form.quota.trim(),
       jobCategory: form.jobCategory || 'All Job Pdf',
+      postName: (form.postName || '').trim(),
+      userId: (form.userId || '').trim(),
+      rollNo: (form.rollNo || '').trim(),
+      examCenter: (form.examCenter || '').trim(),
+      examDate: (form.examDate || '').trim(),
+      fatherStatus: (form.fatherStatus || '').trim(),
+      fatherNid: (form.fatherNid || '').trim(),
+      fatherPassport: (form.fatherPassport || '').trim(),
+      motherStatus: (form.motherStatus || '').trim(),
+      motherNid: (form.motherNid || '').trim(),
+      motherPassport: (form.motherPassport || '').trim(),
+      height: (form.height || '').trim(),
+      weight: (form.weight || '').trim(),
       presentAddress: form.presentAddress,
       permanentAddress: { ...form.presentAddress, sameAsPresent: true },
       education: {
@@ -257,8 +299,8 @@ export default function CustomerModal({ customerId, initialCustomer = null, isOp
                   <input className="form-control" readOnly value={form.id || '(Auto Generated: TTC-0001+)'} style={{ fontWeight: 700, background: '#f1f5f9' }} />
                 </div>
                 <div className="form-group flex-1">
-                  <label>Phone Number *</label>
-                  <input type="tel" className="form-control" required value={form.mobile} onChange={(e) => updateField('mobile', e.target.value)} />
+                  <label>Phone Number</label>
+                  <input type="tel" className="form-control" value={form.mobile} onChange={(e) => updateField('mobile', e.target.value)} />
                 </div>
                 <div className="form-group flex-1">
                   <label>Job Category</label>
@@ -302,9 +344,29 @@ export default function CustomerModal({ customerId, initialCustomer = null, isOp
 
               <div className="form-row">
                 <div className="form-group flex-1"><label>NID Number</label><input className="form-control" value={form.nid} onChange={(e) => updateField('nid', e.target.value)} /></div>
+                <div className="form-group flex-1"><label>Birth Reg No</label><input className="form-control" value={form.birthReg} onChange={(e) => updateField('birthReg', e.target.value)} /></div>
                 <div className="form-group flex-1"><label>Email</label><input type="email" className="form-control" value={form.email} onChange={(e) => updateField('email', e.target.value)} /></div>
                 <div className="form-group flex-1"><label>Quota</label><input className="form-control" value={form.quota} onChange={(e) => updateField('quota', e.target.value)} /></div>
               </div>
+
+              {(form.jobCategory === 'Army Job' || form.jobCategory === 'Navy Job' || form.jobCategory === 'Air Force Job' || form.userId || form.rollNo || form.fatherNid || form.motherNid || form.height || form.weight) && (
+                <>
+                  <h3 className="section-heading">Army / Defence &amp; Parents Info</h3>
+                  <div className="form-row">
+                    <div className="form-group flex-1"><label>Post Name</label><input className="form-control" value={form.postName} onChange={(e) => updateField('postName', e.target.value)} /></div>
+                    <div className="form-group flex-1"><label>User ID</label><input className="form-control" value={form.userId} onChange={(e) => updateField('userId', e.target.value)} /></div>
+                    <div className="form-group flex-1"><label>Roll No</label><input className="form-control" value={form.rollNo} onChange={(e) => updateField('rollNo', e.target.value)} /></div>
+                    <div className="form-group flex-1"><label>Height</label><input className="form-control" value={form.height} onChange={(e) => updateField('height', e.target.value)} /></div>
+                    <div className="form-group flex-1"><label>Weight</label><input className="form-control" value={form.weight} onChange={(e) => updateField('weight', e.target.value)} /></div>
+                  </div>
+                  <div className="form-row">
+                    <div className="form-group flex-1"><label>Father&apos;s Status</label><input className="form-control" value={form.fatherStatus} onChange={(e) => updateField('fatherStatus', e.target.value)} /></div>
+                    <div className="form-group flex-1"><label>Father&apos;s NID</label><input className="form-control" value={form.fatherNid} onChange={(e) => updateField('fatherNid', e.target.value)} /></div>
+                    <div className="form-group flex-1"><label>Mother&apos;s Status</label><input className="form-control" value={form.motherStatus} onChange={(e) => updateField('motherStatus', e.target.value)} /></div>
+                    <div className="form-group flex-1"><label>Mother&apos;s NID</label><input className="form-control" value={form.motherNid} onChange={(e) => updateField('motherNid', e.target.value)} /></div>
+                  </div>
+                </>
+              )}
 
               <h3 className="section-heading">Present Address</h3>
               <div className="form-row">

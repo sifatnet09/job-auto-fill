@@ -274,6 +274,19 @@ export function parseFallback(text) {
     email: '',
     quota: 'Not Applicable',
     departmentalStatus: 'Not Applicable',
+    postName: '',
+    userId: '',
+    rollNo: '',
+    examCenter: '',
+    examDate: '',
+    fatherStatus: '',
+    fatherNid: '',
+    fatherPassport: '',
+    motherStatus: '',
+    motherNid: '',
+    motherPassport: '',
+    height: '',
+    weight: '',
     presentAddress: {
       careOf: '',
       village: '',
@@ -317,15 +330,16 @@ export function parseFallback(text) {
   const lines = normalizedText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
 
   const isKnownLabelLine = (str) =>
-    /^(?:Applicant(?:'s)?\s*Name|Father(?:'s)?\s*Name|Mother(?:'s)?\s*Name|Spouse(?:'s)?\s*Name|Date\s*of\s*Birth|Nationality|Religion|Gender|Sex\b|National\s*ID|NID\b|Birth\s*Reg|Passport|Marital\s*Status|Mobile|E-?mail|Quota|Departmental\s*Status|Present\s*Address|Permanent\s*Address|Care\s*Of|Vill|District|Upazila|Post\s*Office|Post\s*Code|আবেদনকার[ীি]র|প্রার্থীর|পিতার|বাবার|মাতার|মা[য়ে]য়ের|মায়ের)/i.test(str);
+    /^(?:Applicant(?:'s)?\s*Name|Name\b|Post\s*Name|User\s*[I1l]D|Exam\s*Center|Exam\s*Date|Father(?:'s)?\s*(?:Name|Status|NID|Passport)|Mother(?:'s)?\s*(?:Name|Status|NID|Passport)|Spouse(?:'s)?\s*Name|Date\s*of\s*Birth|Nationality|Religion|Gender|Sex\b|National\s*ID|NID\b|Birth\s*Reg|Passport|Mar+ital\s*Status|Height|Weight|Mobile|E-?mail|Quota|Departmental\s*Status|Present\s*Address|Permanent\s*Address|Care\s*Of|Vill|District|Upazila|Post\s*Office|Post\s*Code|Examination\b|আবেদনকার[ীি]র|প্রার্থীর|পিতার|বাবার|মাতার|মা[য়ে]য়ের|মায়ের)/i.test(str);
 
-  const inlineBoundaryRe = /\s{2,}(?:Applicant(?:'s)?\s*Name|Candidate(?:'s)?\s*Name|Father(?:'s)?\s*Name|Mother(?:'s)?\s*Name|Spouse(?:'s)?\s*Name|Date\s*of\s*Birth|Nationality|Religion|Gender|Sex\b|National\s*ID|NID\b|Birth\s*Reg|Passport|Marital\s*Status|Mobile|Phone|E-?mail|Quota|Departmental\s*Status|Present\s*Address|Permanent\s*Address|আবেদনকার[ীি]র|প্রার্থীর|পিতার|বাবার|মাতার|মা[য়ে]য়ের|মায়ের)\b/i;
+  const inlineBoundaryRe = /\s{2,}(?:Applicant(?:'s)?\s*Name|Candidate(?:'s)?\s*Name|Father(?:'s)?\s*(?:Name|Status|NID|Passport)|Mother(?:'s)?\s*(?:Name|Status|NID|Passport)|Spouse(?:'s)?\s*Name|Date\s*of\s*Birth|Nationality|Religion|Gender|Sex\b|National\s*ID|NID\s*(?:No\.?|Number)?\b|Birth\s*Reg|Passport|Mar+ital\s*Status|Height|Weight|Roll(?:\s*No\.?)?\b|Exam\s*Center|Exam\s*Date|Mobile|Phone|E-?mail|Quota|Departmental\s*Status|Present\s*Address|Permanent\s*Address|আবেদনকার[ীি]র|প্রার্থীর|পিতার|বাবার|মাতার|মা[য়ে]য়ের|মায়ের)\b/i;
 
-  const extractAfterLabel = (labelRegex, filterFn = null) => {
+  const extractAfterLabel = (labelRegex, filterFn = null, excludeLineBeforeRe = null) => {
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       const m = line.match(labelRegex);
       if (m) {
+        if (excludeLineBeforeRe && excludeLineBeforeRe.test(line.slice(0, m.index))) continue;
         let rest = line.slice(m.index + m[0].length);
         const cut = rest.search(inlineBoundaryRe);
         if (cut > 0) rest = rest.slice(0, cut);
@@ -366,9 +380,42 @@ export function parseFallback(text) {
   };
   const hasBanglaName = (v) => Boolean(cleanBanglaName(v));
 
+  // 0. Army / Recruitment Admit Card Metadata (Post Name, User ID, Roll, Exam Center, Exam Date)
+  const postRes = extractAfterLabel(/(?:Post\s*Name|Name\s*of\s*the\s*Post)\b/i);
+  if (postRes.value) profile.postName = postRes.value.replace(/^[:\s-]+/, '').trim();
+
+  const userIdRes = extractAfterLabel(/\bUser\s*[I1l]D\b/i);
+  if (userIdRes.value) {
+    const uidM = userIdRes.value.match(/^([A-Z0-9]{5,14})\b/i);
+    if (uidM) profile.userId = uidM[1].toUpperCase();
+  }
+
+  for (const line of lines) {
+    if (/\bExamination\b.*\bRoll\b|\bS\.?S\.?C\b|\bH\.?S\.?C\b|\bJ\.?S\.?C\b/i.test(line)) continue;
+    const rollM = line.match(/\bRoll(?:\s*No\.?)?\s*[:|]?\s*(\d{2,10})\b/i);
+    if (rollM && (/\bUser\s*[I1l]D\b|\bAdmit\b/i.test(line) || /^Roll\b/i.test(line))) {
+      profile.rollNo = rollM[1];
+      break;
+    }
+  }
+
+  const examCenterRes = extractAfterLabel(/\bExam\s*Center\b/i);
+  if (examCenterRes.value) profile.examCenter = examCenterRes.value.trim();
+
+  const examDateRes = extractAfterLabel(/\bExam\s*Date\b/i);
+  if (examDateRes.value) profile.examDate = examDateRes.value.trim();
+
   // 1. Names (English & Bengali)
-  const appNameRes = extractAfterLabel(/(?:Applicant(?:'s)?|Candidate(?:'s)?|Name\s*of\s*Applicant)\s*Name?(?!\s*\(\s*(?:বাংলা|bn|in\s*bangla))/i);
-  if (appNameRes.value) profile.applicantName = cleanEnglishName(appNameRes.value);
+  let appNameRes = extractAfterLabel(/(?:Applicant(?:'s)?|Candidate(?:'s)?|Name\s*of\s*Applicant)\s*Name?(?!\s*\(\s*(?:বাংলা|bn|in\s*bangla))/i);
+  if (!appNameRes.value) {
+    appNameRes = extractAfterLabel(/^\s*\|?\s*Name\b/i, (v) => !/^(?:of\s+the\s+Post|Post)\b/i.test(v));
+  }
+  if (appNameRes.value) {
+    profile.applicantName = cleanEnglishName(appNameRes.value);
+  } else {
+    const declM = normalizedText.match(/\b[I1l|],\s*([A-Z][A-Z.\s'-]{3,55}),\s*do\s+hereby\s+(?:certify|declare)\b/);
+    if (declM) profile.applicantName = cleanEnglishName(declM[1]);
+  }
 
   const appNameBnRes = extractAfterLabel(/(?:আবেদনকার[ীি]র\s*নাম(?:\s*\(\s*বাংলায়?\s*\))?|প্রার্থীর\s*নাম(?:\s*\(\s*বাংলায়?\s*\))?|(?:Applicant|Candidate)(?:'s)?\s*Name\s*\(\s*(?:বাংলায়?|bn|in\s*bangla)\s*\)|নাম\s*\(\s*বাংলায়?\s*\))/i, hasBanglaName);
   if (appNameBnRes.value) {
@@ -450,8 +497,9 @@ export function parseFallback(text) {
   else if (/\bMale\b|পুরুষ/i.test(genSrc)) profile.gender = 'Male';
   else if (/\bThird\s*Gender\b|তৃতীয়\s*লিঙ্গ/i.test(genSrc)) profile.gender = 'Third Gender';
 
-  // 4. NID, Birth Reg, Passport
-  const nidRes = extractAfterLabel(/(?:National\s*ID(?:\s*\(?NID\)?)?(?:\s*(?:No|Number))?|\bNID\s*(?:No|Number)?\b)/i);
+  // 4. NID, Birth Reg, Passport (guard against Father's/Mother's NID & Passport leaking into applicant fields)
+  const parentPrefixRe = /(?:Father|Mother)(?:'s)?\s*$/i;
+  const nidRes = extractAfterLabel(/(?:National\s*ID(?:\s*\(?NID\)?)?(?:\s*(?:No\.?|Number))?|\bNID\s*(?:No\.?|Number)?\b)/i, null, parentPrefixRe);
   if (nidRes.value && !/^(?:N\/A|No|None|Nil|-)$/i.test(nidRes.value)) {
     const nidMatch = nidRes.value.match(/\b(\d{10}|\d{13}|\d{17})\b/);
     if (nidMatch) profile.nid = nidMatch[1];
@@ -460,25 +508,72 @@ export function parseFallback(text) {
     if (nidMatch) profile.nid = nidMatch[1];
   }
 
-  const bregRes = extractAfterLabel(/Birth\s*Reg(?:istration)?(?:\s*(?:ID|No|Number))?/i);
+  const bregRes = extractAfterLabel(/Birth\s*Reg(?:istration)?\.?(?:\s*(?:ID|No\.?|Number))?/i);
   if (bregRes.value && !/^(?:N\/A|No|None|Nil|-)$/i.test(bregRes.value)) {
     const bm = bregRes.value.match(/\d{10,20}/);
     if (bm) profile.birthReg = bm[0];
   }
 
-  const passRes = extractAfterLabel(/Passport\s*(?:ID|No|Number)?/i);
+  const passRes = extractAfterLabel(/Passport\s*(?:ID|No\.?|Number)?/i, null, parentPrefixRe);
   if (passRes.value && !/^(?:N\/A|No|None|Nil|Not\s*Applicable|Not\s*Available|-)$/i.test(passRes.value)) {
     const pm = passRes.value.match(/\b([A-Z]{0,3}\d[A-Z0-9]{4,14})\b/i);
     if (pm) profile.passport = pm[1].toUpperCase();
   }
 
+  // 4b. Army/Defence Parent Details & Physical Measurements
+  const fStatRes = extractAfterLabel(/Father(?:'s)?\s*Status\b/i);
+  if (fStatRes.value) profile.fatherStatus = fStatRes.value.replace(/[^A-Za-z\s]/g, '').trim();
+
+  const fNidRes = extractAfterLabel(/Father(?:'s)?\s*NID(?:\s*(?:No\.?|Number))?\b/i);
+  if (fNidRes.value) {
+    const m = fNidRes.value.match(/\b(\d{10}|\d{13}|\d{17})\b/);
+    if (m) profile.fatherNid = m[1];
+  }
+
+  const fPassRes = extractAfterLabel(/Father(?:'s)?\s*Passport(?:\s*(?:No\.?|Number))?\b/i);
+  if (fPassRes.value && !/^(?:N\/A|No|None|Nil|-|\|)$/i.test(fPassRes.value)) {
+    const m = fPassRes.value.match(/\b([A-Z]{0,3}\d[A-Z0-9]{4,14})\b/i);
+    if (m) profile.fatherPassport = m[1].toUpperCase();
+  }
+
+  const mStatRes = extractAfterLabel(/Mother(?:'s)?\s*Status\b/i);
+  if (mStatRes.value) profile.motherStatus = mStatRes.value.replace(/[^A-Za-z\s]/g, '').trim();
+
+  const mNidRes = extractAfterLabel(/Mother(?:'s)?\s*NID(?:\s*(?:No\.?|Number))?\b/i);
+  if (mNidRes.value) {
+    const m = mNidRes.value.match(/\b(\d{10}|\d{13}|\d{17})\b/);
+    if (m) profile.motherNid = m[1];
+  }
+
+  const mPassRes = extractAfterLabel(/Mother(?:'s)?\s*Passport(?:\s*(?:No\.?|Number))?\b/i);
+  if (mPassRes.value && !/^(?:N\/A|No|None|Nil|-|\|)$/i.test(mPassRes.value)) {
+    const m = mPassRes.value.match(/\b([A-Z]{0,3}\d[A-Z0-9]{4,14})\b/i);
+    if (m) profile.motherPassport = m[1].toUpperCase();
+  }
+
+  const heightRes = extractAfterLabel(/\bHeight\b/i);
+  if (heightRes.value) {
+    profile.height = heightRes.value.replace(/\s+/g, ' ').trim();
+  } else {
+    const hm = normalizedText.match(/\b([4-6]\s*['’]\s*\d{1,2}(?:\.\d+)?\s*(?:["”]|''))\b/);
+    if (hm) profile.height = hm[1].trim();
+  }
+
+  const weightRes = extractAfterLabel(/\bWeight\b/i);
+  if (weightRes.value) {
+    profile.weight = weightRes.value.replace(/\s+/g, ' ').trim();
+  } else {
+    const wm = normalizedText.match(/\b(\d{2,3}\s*KG(?:\s*\d{1,3}\s*Gram)?)\b/i);
+    if (wm) profile.weight = wm[1].trim();
+  }
+
   // 5. Marital Status & Spouse Name
-  const marRes = extractAfterLabel(/Marital\s*Status/i);
+  const marRes = extractAfterLabel(/Mar+ital\s*Status/i);
   const marSrc = marRes.value || text;
-  if (/\bMarried\b/i.test(marSrc)) {
-    profile.maritalStatus = 'Married';
-  } else if (/\bSingle\b|\bUnmarried\b/i.test(marSrc)) {
+  if (/\bUnmarried\b|\bSingle\b/i.test(marSrc)) {
     profile.maritalStatus = 'Single';
+  } else if (/\bMarried\b/i.test(marSrc)) {
+    profile.maritalStatus = 'Married';
   }
   const spouseRes = extractAfterLabel(/Spouse(?:'s)?\s*Name/i);
   const spouseCandidate = spouseRes.value || (marSrc.match(/Spouse\s*(?:Name)?\s*[:\]]?\s*([A-Za-z.\s'-]+)/i)?.[1] || '');
@@ -545,9 +640,43 @@ export function parseFallback(text) {
     { key: 'postCode', regex: /Post(?:al)?\s*Code/i }
   ];
 
+  // 8a. Inline Single-Block Address (Bangladesh Army Admit Card format:
+  // "Permanent Address | House: ... Village/Road: KESHAIL Thana: BADALGACHHI District: NAOGAON Postal Code: 6570")
+  const inlineAddrLines = new Set();
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (/\bVillage\s*\/\s*Road\s*:/i.test(ln) || (/\bThana\s*:/i.test(ln) && /\bDistrict\s*:/i.test(ln))) {
+      inlineAddrLines.add(i);
+      let combined = ln;
+      for (let k = i + 1; k < Math.min(lines.length, i + 3); k++) {
+        if (/\b(?:Examination|S\.?S\.?C|H\.?S\.?C|Declaration)\b/i.test(lines[k])) break;
+        if (/^(?:Address\b|\d{4}\b)/i.test(lines[k]) || /\b(?:Postal|Post)\s*Code\s*:\s*$/i.test(combined)) {
+          combined += ' ' + lines[k];
+          inlineAddrLines.add(k);
+        } else {
+          break;
+        }
+      }
+      const target = /Present/i.test(ln) ? profile.presentAddress : profile.permanentAddress;
+      const houseM = combined.match(/\bHouse\s*:\s*(.*?)(?=\s*(?:Village(?:\s*\/\s*Road)?|Road|Thana|Upazila|District|Post(?:al)?\s*Code)\s*:|$)/i);
+      const villM = combined.match(/\bVillage(?:\s*\/\s*Road)?\s*:\s*(.*?)(?=\s*(?:Thana|Upazila|District|Post(?:al)?\s*Code)\s*:|$)/i);
+      const thanaM = combined.match(/\b(?:Thana|Upazila)\s*:\s*(.*?)(?=\s*(?:District|Post(?:al)?\s*Code)\s*:|$)/i);
+      const distM = combined.match(/\bDistrict\s*:\s*(.*?)(?=\s*(?:Post(?:al)?\s*Code)\s*:|$)/i);
+      const pcM = combined.match(/\bPost(?:al)?\s*Code\s*:\s*(?:Address\s*)?(\d{4})\b/i);
+      const houseVal = houseM ? houseM[1].replace(/\bAddress\b/gi, '').trim() : '';
+      const villVal = villM ? villM[1].replace(/\bAddress\b/gi, '').trim() : '';
+      const fullVill = [houseVal, villVal].filter(Boolean).join(', ');
+      if (fullVill) applyAddressField(target, 'village', fullVill);
+      if (thanaM && thanaM[1].trim()) applyAddressField(target, 'upazila', thanaM[1].trim());
+      if (distM && distM[1].trim()) applyAddressField(target, 'district', distM[1].trim());
+      if (pcM) applyAddressField(target, 'postCode', pcM[1]);
+    }
+  }
+
   const hasAddressHeader = lines.some(l => /Present\s*Address|বর্তমান\s*ঠিকানা|Permanent\s*Address|স্থায়ী\s*ঠিকানা/i.test(l));
   let addrSection = hasAddressHeader ? 'wait' : 'auto';
   for (let i = 0; i < lines.length; i++) {
+    if (inlineAddrLines.has(i)) continue;
     const line = lines[i];
     const hasPresHead = /Present\s*Address|বর্তমান\s*ঠিকানা/i.test(line);
     const hasPermHead = /Permanent\s*Address|স্থায়ী\s*ঠিকানা/i.test(line);
@@ -601,6 +730,16 @@ export function parseFallback(text) {
 
   if (!profile.permanentAddress.district && profile.presentAddress.district) {
     profile.permanentAddress = { ...profile.presentAddress, sameAsPresent: true };
+  } else if (!profile.presentAddress.district && profile.permanentAddress.district) {
+    profile.presentAddress = {
+      careOf: profile.permanentAddress.careOf || profile.fatherName || '',
+      village: profile.permanentAddress.village || '',
+      district: profile.permanentAddress.district || '',
+      upazila: profile.permanentAddress.upazila || '',
+      postOffice: profile.permanentAddress.postOffice || '',
+      postCode: profile.permanentAddress.postCode || ''
+    };
+    profile.permanentAddress.sameAsPresent = true;
   } else {
     profile.permanentAddress.sameAsPresent =
       profile.presentAddress.district === profile.permanentAddress.district &&
@@ -610,6 +749,15 @@ export function parseFallback(text) {
 
   // 9. Educational Qualifications
   const bdBoards = ['Rajshahi', 'Dhaka', 'Cumilla', 'Chattogram', 'Jashore', 'Barishal', 'Sylhet', 'Dinajpur', 'Mymensingh', 'Madrasah', 'Technical', 'BTEB', 'Comilla', 'Chittagong', 'Jessore', 'Barisal'];
+  const bdBoardAbbrMap = {
+    TEC: 'Technical', TECH: 'Technical', BTEB: 'Technical',
+    RAJ: 'Rajshahi', DHA: 'Dhaka', DHK: 'Dhaka',
+    COM: 'Cumilla', CUM: 'Cumilla',
+    CHI: 'Chattogram', CTG: 'Chattogram', CHA: 'Chattogram',
+    JES: 'Jashore', JAS: 'Jashore',
+    BAR: 'Barishal', SYL: 'Sylhet', DIN: 'Dinajpur',
+    MYM: 'Mymensingh', MAD: 'Madrasah'
+  };
   const normalizeBoardName = (b) => {
     if (/^comilla$/i.test(b)) return 'Cumilla';
     if (/^chittagong$/i.test(b)) return 'Chattogram';
@@ -622,6 +770,8 @@ export function parseFallback(text) {
     for (const b of bdBoards) {
       if (new RegExp(`\\b${b}\\b`, 'i').test(str) || new RegExp(b, 'i').test(str)) return normalizeBoardName(b);
     }
+    const abbrM = str.match(/\b(TEC|TECH|RAJ|DHA|DHK|COM|CUM|CHI|CTG|CHA|JES|JAS|BAR|SYL|DIN|MYM|MAD)\b/);
+    if (abbrM && bdBoardAbbrMap[abbrM[1]]) return bdBoardAbbrMap[abbrM[1]];
     if (/ajshahi/i.test(str)) return 'Rajshahi';
     if (/haka/i.test(str)) return 'Dhaka';
     return '';
@@ -720,10 +870,10 @@ export function parseFallback(text) {
     const isSectionHeader = /^Education\s*[1-5]\b/i.test(startLine);
     const preLines = [];
 
-    if (!isSectionHeader && !isEduFieldLabel(startLine)) {
+    if (!isSectionHeader && !isEduFieldLabel(startLine) && !/\b(19\d{2}|20\d{2})\b/.test(startLine)) {
       for (let p = startIdx - 1; p >= Math.max(lastConsumedEduLine + 1, startIdx - 3, 0); p--) {
         const pl = lines[p];
-        if (detectEduLevel(pl) || isEduTableHeader(pl) || isEduFieldLabel(pl) || /^[^:]{2,30}:\s*\S/.test(pl) || isKnownLabelLine(pl)) break;
+        if (inlineAddrLines.has(p) || /^(?:Address|Permanent|Present)\b/i.test(pl) || detectEduLevel(pl) || isEduTableHeader(pl) || isEduFieldLabel(pl) || /^[^:]{2,30}:\s*\S/.test(pl) || isKnownLabelLine(pl)) break;
         // Only prepend if it looks like an upper wrapped table cell (e.g. Board/University or unclosed/closing paren) without its own passing year
         if (/\b(19\d{2}|20\d{2})\b/.test(pl)) break;
         preLines.unshift(pl);

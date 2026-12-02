@@ -33,6 +33,19 @@ function normalizeCustomer(c = {}, defaultCategory = 'All Job Pdf') {
     email: c.email || '',
     maritalStatus: c.maritalStatus || 'Single',
     spouseName: c.spouseName || '',
+    postName: c.postName || '',
+    userId: c.userId || '',
+    rollNo: c.rollNo || '',
+    examCenter: c.examCenter || '',
+    examDate: c.examDate || '',
+    fatherStatus: c.fatherStatus || '',
+    fatherNid: c.fatherNid || '',
+    fatherPassport: c.fatherPassport || '',
+    motherStatus: c.motherStatus || '',
+    motherNid: c.motherNid || '',
+    motherPassport: c.motherPassport || '',
+    height: c.height || '',
+    weight: c.weight || '',
     presentAddress: { careOf: '', village: '', district: '', upazila: '', postOffice: '', postCode: '', ...(c.presentAddress || {}) },
     permanentAddress: { sameAsPresent: true, careOf: '', village: '', district: '', upazila: '', postOffice: '', postCode: '', ...(c.permanentAddress || {}) },
     education: {
@@ -43,6 +56,87 @@ function normalizeCustomer(c = {}, defaultCategory = 'All Job Pdf') {
       masters: { ...emptyEdu.masters, ...(c.education?.masters || {}) }
     }
   };
+}
+
+function buildCopyAllText(form) {
+  if (!form) return '';
+  const rows = [];
+  const add = (label, val) => {
+    const v = String(val || '').trim();
+    if (v) rows.push(`${label}: ${v}`);
+  };
+  add('Job Category', form.jobCategory);
+  add('Post Name', form.postName);
+  add('User ID', form.userId);
+  add('Roll No', form.rollNo);
+  add('Exam Center', form.examCenter);
+  add('Exam Date', form.examDate);
+  add('Name', form.applicantName);
+  add('Name (Bangla)', form.applicantNameBn);
+  add('Date of Birth', form.dob);
+  add('Gender', form.gender);
+  add('Religion', form.religion);
+  add('Nationality', form.nationality);
+  add('Marital Status', form.maritalStatus);
+  add('Spouse Name', form.spouseName);
+  add('NID No', form.nid);
+  add('Birth Reg No', form.birthReg);
+  add('Passport No', form.passport);
+  add('Mobile', form.mobile);
+  add('Email', form.email);
+  add('Height', form.height);
+  add('Weight', form.weight);
+  add("Father's Name", form.fatherName);
+  add("Father's Name (Bangla)", form.fatherNameBn);
+  add("Father's Status", form.fatherStatus);
+  add("Father's NID", form.fatherNid);
+  add("Father's Passport No", form.fatherPassport);
+  add("Mother's Name", form.motherName);
+  add("Mother's Name (Bangla)", form.motherNameBn);
+  add("Mother's Status", form.motherStatus);
+  add("Mother's NID", form.motherNid);
+  add("Mother's Passport No", form.motherPassport);
+  const pa = form.presentAddress || {};
+  const paParts = [
+    pa.careOf ? `C/O: ${pa.careOf}` : '',
+    pa.village ? `Village/Road: ${pa.village}` : '',
+    pa.upazila ? `Thana/Upazila: ${pa.upazila}` : '',
+    pa.postOffice ? `Post Office: ${pa.postOffice}` : '',
+    pa.district ? `District: ${pa.district}` : '',
+    pa.postCode ? `Postal Code: ${pa.postCode}` : ''
+  ].filter(Boolean);
+  if (paParts.length) rows.push(`Present Address: ${paParts.join(', ')}`);
+  const per = form.permanentAddress || {};
+  if (per.sameAsPresent === false) {
+    const perParts = [
+      per.careOf ? `C/O: ${per.careOf}` : '',
+      per.village ? `Village/Road: ${per.village}` : '',
+      per.upazila ? `Thana/Upazila: ${per.upazila}` : '',
+      per.postOffice ? `Post Office: ${per.postOffice}` : '',
+      per.district ? `District: ${per.district}` : '',
+      per.postCode ? `Postal Code: ${per.postCode}` : ''
+    ].filter(Boolean);
+    if (perParts.length) rows.push(`Permanent Address: ${perParts.join(', ')}`);
+  } else if (paParts.length) {
+    rows.push(`Permanent Address: ${paParts.join(', ')}`);
+  }
+  const edu = form.education || {};
+  if (edu.jsc?.examination || edu.jsc?.roll) {
+    rows.push(`JSC/Eight: ${[edu.jsc.examination, edu.jsc.board, edu.jsc.roll ? `Roll ${edu.jsc.roll}` : '', edu.jsc.institute, edu.jsc.result ? `GPA ${edu.jsc.result}` : '', edu.jsc.passingYear].filter(Boolean).join(' | ')}`);
+  }
+  if (edu.ssc?.examination || edu.ssc?.roll) {
+    rows.push(`SSC/Equivalent: ${[edu.ssc.examination, edu.ssc.group, edu.ssc.board, edu.ssc.passingYear, edu.ssc.roll ? `Roll ${edu.ssc.roll}` : '', edu.ssc.result ? `GPA ${edu.ssc.result}` : ''].filter(Boolean).join(' | ')}`);
+  }
+  if (edu.hsc?.examination || edu.hsc?.roll) {
+    rows.push(`HSC/Equivalent: ${[edu.hsc.examination, edu.hsc.group, edu.hsc.board, edu.hsc.passingYear, edu.hsc.roll ? `Roll ${edu.hsc.roll}` : '', edu.hsc.result ? `GPA ${edu.hsc.result}` : ''].filter(Boolean).join(' | ')}`);
+  }
+  if (edu.graduation?.examination || edu.graduation?.institute || edu.graduation?.result) {
+    rows.push(`Graduation: ${[edu.graduation.examination, edu.graduation.subject, edu.graduation.institute, edu.graduation.result, edu.graduation.passingYear, edu.graduation.duration].filter(Boolean).join(' | ')}`);
+  }
+  if (edu.masters?.examination || edu.masters?.institute || edu.masters?.result) {
+    rows.push(`Masters: ${[edu.masters.examination, edu.masters.subject, edu.masters.institute, edu.masters.result, edu.masters.passingYear, edu.masters.duration].filter(Boolean).join(' | ')}`);
+  }
+  return rows.join('\n');
 }
 
 export default function PdfParserView({
@@ -139,8 +233,14 @@ export default function PdfParserView({
           res = res2;
         }
 
-        // If any Bangla name, DOB, or all education entries are still missing, run high-DPI borderless OCR and merge non-empty values
-        if ((!res.customer?.applicantNameBn || !res.customer?.fatherNameBn || !res.customer?.motherNameBn || !res.customer?.dob || (!res.customer?.education?.ssc && !res.customer?.education?.jsc)) && ocr.method !== 'tesseract-browser') {
+        // If any Bangla name, DOB, or all education entries are still missing (skip redundant Bangla pass on English-only Army Admit Cards)
+        const isCompleteArmyCard = Boolean(
+          (res.customer?.userId || res.customer?.fatherNid || res.customer?.height) &&
+          res.customer?.applicantName &&
+          res.customer?.fatherName &&
+          res.customer?.dob
+        );
+        if (!isCompleteArmyCard && (!res.customer?.applicantNameBn || !res.customer?.fatherNameBn || !res.customer?.motherNameBn || !res.customer?.dob || (!res.customer?.education?.ssc && !res.customer?.education?.jsc)) && ocr.method !== 'tesseract-browser') {
           const ocr2 = await runBrowserOcr(file, res.extractedImages || [], (msg) => setStatusText(msg), { forceOcr: true });
           if (ocr2.text && ocr2.text.trim().length > 15) {
             setStatusText('Merging Bangla OCR fields...');
@@ -325,12 +425,56 @@ export default function PdfParserView({
 
       {form && (
         <div id="parse-result-panel" className="panel">
-          <div className="panel-header">
-            <h2>Extracted Customer Details (Auto-Filled)</h2>
-            <span id="extraction-method-badge" className="badge badge-success">{methodBadge}</span>
+          <div className="panel-header" style={{ flexWrap: 'wrap', gap: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <h2>Extracted Customer Details (Auto-Filled)</h2>
+              <span id="extraction-method-badge" className="badge badge-success">{methodBadge}</span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(buildCopyAllText(form));
+                  showToast('📋 All extracted PDF information copied to clipboard!');
+                } catch {
+                  alert('Copy failed — please allow clipboard permission.');
+                }
+              }}
+              title="Copy all extracted PDF fields to clipboard"
+            >
+              <i className="fa-regular fa-copy"></i> Copy All Info
+            </button>
           </div>
           <div className="panel-body">
             <form id="parsed-customer-form" onSubmit={handleSave}>
+              {(jobCategory !== 'All Job Pdf' || form.userId || form.rollNo || form.postName || form.fatherNid || form.motherNid || form.height || form.weight) && (
+                <>
+                  <h3 className="section-heading">Army / Defence Admit Card &amp; Parents Info</h3>
+                  <div className="form-row">
+                    <div className="form-group flex-1"><label>Post Name</label><input className="form-control" value={form.postName} onChange={(e) => updateField('postName', e.target.value)} /></div>
+                    <div className="form-group flex-1"><label>User ID</label><input className="form-control" value={form.userId} onChange={(e) => updateField('userId', e.target.value)} /></div>
+                    <div className="form-group flex-1"><label>Admit Roll No</label><input className="form-control" value={form.rollNo} onChange={(e) => updateField('rollNo', e.target.value)} /></div>
+                    <div className="form-group flex-1"><label>Height</label><input className="form-control" value={form.height} onChange={(e) => updateField('height', e.target.value)} /></div>
+                    <div className="form-group flex-1"><label>Weight</label><input className="form-control" value={form.weight} onChange={(e) => updateField('weight', e.target.value)} /></div>
+                  </div>
+                  <div className="form-row">
+                    <div className="form-group flex-1"><label>Exam Center</label><input className="form-control" value={form.examCenter} onChange={(e) => updateField('examCenter', e.target.value)} /></div>
+                    <div className="form-group flex-1"><label>Exam Date</label><input className="form-control" value={form.examDate} onChange={(e) => updateField('examDate', e.target.value)} /></div>
+                  </div>
+                  <div className="form-row">
+                    <div className="form-group flex-1"><label>Father&apos;s Status</label><input className="form-control" value={form.fatherStatus} onChange={(e) => updateField('fatherStatus', e.target.value)} /></div>
+                    <div className="form-group flex-1"><label>Father&apos;s NID</label><input className="form-control" value={form.fatherNid} onChange={(e) => updateField('fatherNid', e.target.value)} /></div>
+                    <div className="form-group flex-1"><label>Father&apos;s Passport No</label><input className="form-control" value={form.fatherPassport} onChange={(e) => updateField('fatherPassport', e.target.value)} /></div>
+                  </div>
+                  <div className="form-row">
+                    <div className="form-group flex-1"><label>Mother&apos;s Status</label><input className="form-control" value={form.motherStatus} onChange={(e) => updateField('motherStatus', e.target.value)} /></div>
+                    <div className="form-group flex-1"><label>Mother&apos;s NID</label><input className="form-control" value={form.motherNid} onChange={(e) => updateField('motherNid', e.target.value)} /></div>
+                    <div className="form-group flex-1"><label>Mother&apos;s Passport No</label><input className="form-control" value={form.motherPassport} onChange={(e) => updateField('motherPassport', e.target.value)} /></div>
+                  </div>
+                </>
+              )}
+
               <h3 className="section-heading">Basic &amp; Personal Information</h3>
               <div className="form-row">
                 <div className="form-group flex-1"><label>Applicant Name (English) *</label><input className="form-control" required value={form.applicantName} onChange={(e) => updateField('applicantName', e.target.value)} /></div>
@@ -375,7 +519,7 @@ export default function PdfParserView({
               </div>
 
               <div className="form-row">
-                <div className="form-group flex-1"><label>Mobile Number *</label><input type="tel" className="form-control" required value={form.mobile} onChange={(e) => updateField('mobile', e.target.value)} /></div>
+                <div className="form-group flex-1"><label>Mobile Number</label><input type="tel" className="form-control" placeholder="017XXXXXXXX (Optional on Admit Card)" value={form.mobile} onChange={(e) => updateField('mobile', e.target.value)} /></div>
                 <div className="form-group flex-1"><label>Email Address</label><input type="email" className="form-control" value={form.email} onChange={(e) => updateField('email', e.target.value)} /></div>
                 <div className="form-group flex-1">
                   <label>Marital Status</label>
