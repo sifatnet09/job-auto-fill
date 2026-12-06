@@ -288,7 +288,8 @@ export default function PhotoMakerView({ showToast }) {
       setRemoveBg(true);
       setAutoStudioRelight(true);
       setEnhance({ ...AUTO_STUDIO_ENHANCE });
-      setOutfitId(mode === 'formal-shirt' ? 'shirt_lightblue' : 'none');
+      setOutfitId((prev) => (mode === 'formal-shirt' ? (prev && prev !== 'none' ? prev : 'shirt_lightblue') : 'none'));
+      if (mode === 'formal-shirt') setActiveToolTab('shirt');
       setOutfitAdjust({ offsetX: 0, offsetY: 0, scale: 1.0 });
       setAiAppliedMode(mode);
       if (sourceCanvas && maskFloat) {
@@ -333,10 +334,9 @@ export default function PhotoMakerView({ showToast }) {
       }
     } catch (err) {
       const msg = err.message || 'AI generation failed.';
-      if (/API Key|NO_GEMINI_KEY/i.test(msg)) {
-        applyLocalMode();
-      } else {
-        setAiErrorMsg(msg);
+      applyLocalMode();
+      if (!/API Key|NO_GEMINI_KEY/i.test(msg)) {
+        setAiErrorMsg(`Gemini AI unavailable (${msg}) — applied instant 100% local Formal Shirt studio mode!`);
       }
     } finally {
       setAiGeneratingMode('');
@@ -430,9 +430,10 @@ export default function PhotoMakerView({ showToast }) {
     }
     loadOutfitImage(outfitId)
       .then((img) => {
-        if (alive) setOutfitImg(img);
+        if (alive && img) setOutfitImg({ id: outfitId, img });
       })
-      .catch(() => {
+      .catch((err) => {
+        console.warn('Outfit image load error:', err);
         if (alive) setOutfitImg(null);
       });
     return () => {
@@ -456,8 +457,12 @@ export default function PhotoMakerView({ showToast }) {
         edgeFeather,
         enhance
       });
-      if (outfitId && outfitId !== 'none' && outfitImg && maskFloat) {
-        out = compositeStudioOutfit(out, maskFloat, outfitId, outfitImg, outfitAdjust, bgColor, studioGradient);
+      if (outfitId && outfitId !== 'none' && outfitImg?.img && outfitImg.id === outfitId) {
+        try {
+          out = compositeStudioOutfit(out, maskFloat, outfitId, outfitImg.img, outfitAdjust, bgColor, studioGradient);
+        } catch (err) {
+          console.warn('Formal shirt composite error:', err);
+        }
       }
       setProcessedCanvas(out);
     }, 35);

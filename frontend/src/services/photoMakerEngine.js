@@ -44,7 +44,7 @@ export const OUTFIT_PRESETS = [
     id: 'shirt_lightblue',
     label: 'Light Blue Shirt',
     desc: 'Standard BD Passport Shirt (No Tie)',
-    src: '/images/outfits/shirt_lightblue.png?v=3',
+    src: '/images/outfits/shirt_lightblue.png?v=4',
     collarCenterX: 0.5000,
     collarWidth: 0.2044,
     holeTopY: 0.1607,
@@ -54,7 +54,7 @@ export const OUTFIT_PRESETS = [
     id: 'shirt_navy',
     label: 'Dark Navy Shirt',
     desc: 'Executive Navy Formal Shirt (No Tie)',
-    src: '/images/outfits/shirt_navy.png?v=3',
+    src: '/images/outfits/shirt_navy.png?v=4',
     collarCenterX: 0.5006,
     collarWidth: 0.2233,
     holeTopY: 0.1384,
@@ -64,7 +64,7 @@ export const OUTFIT_PRESETS = [
     id: 'shirt_white',
     label: 'White Formal Shirt',
     desc: 'Pure White Dress Shirt (No Tie)',
-    src: '/images/outfits/shirt_white.png?v=3',
+    src: '/images/outfits/shirt_white.png?v=4',
     collarCenterX: 0.5006,
     collarWidth: 0.1967,
     holeTopY: 0.1652,
@@ -74,7 +74,7 @@ export const OUTFIT_PRESETS = [
     id: 'suit_blazer',
     label: 'Black Blazer & Tie',
     desc: 'Formal Coat, White Shirt & Tie',
-    src: '/images/outfits/suit_blazer.png?v=3',
+    src: '/images/outfits/suit_blazer.png?v=4',
     collarCenterX: 0.5011,
     collarWidth: 0.1800,
     holeTopY: 0.1310,
@@ -96,7 +96,11 @@ export async function loadOutfitImage(outfitId) {
   if (cachedOutfitImages[outfitId]) return cachedOutfitImages[outfitId];
   const img = await new Promise((resolve, reject) => {
     const el = new Image();
-    el.crossOrigin = 'anonymous';
+    // Only set crossOrigin for external URLs — same-origin /images/outfits/... NEVER needs CORS
+    // and setting crossOrigin='anonymous' triggers Chrome CORS cache-mismatch failures when thumbnails load the same URL!
+    if (/^https?:\/\//i.test(preset.src) && !preset.src.startsWith(window.location.origin)) {
+      el.crossOrigin = 'anonymous';
+    }
     el.onload = () => resolve(el);
     el.onerror = () => reject(new Error(`Failed to load outfit ${preset.label}`));
     el.src = preset.src;
@@ -106,11 +110,83 @@ export async function loadOutfitImage(outfitId) {
 }
 
 /**
- * Automatically detects the person's neck pinch, collar base, head center, and shoulder width
- * from the HD segmentation mask so the formal shirt fits seamlessly around the real neck!
+ * Fallback face/neck estimator using skin-tone pixels when segmentation mask has no clear neck pinch
+ * (e.g. long hair, hijab, busy background, or Remove BG turned OFF).
  */
-export function detectPortraitNeckGeometry(maskFloat, W, H) {
-  if (!maskFloat || !W || !H) return null;
+function detectFaceNeckFallback(studioCanvas) {
+  const W = studioCanvas.width;
+  const H = studioCanvas.height;
+  const ctx = studioCanvas.getContext('2d', { willReadFrequently: true });
+  const d = ctx.getImageData(0, 0, W, H).data;
+
+  const step = Math.max(2, Math.floor(Math.min(W, H) / 180));
+  let sumX = 0, cnt = 0;
+  let minY = H, maxY = 0;
+  const xs = [];
+  const ys = [];
+
+  for (let y = Math.floor(H * 0.05); y < Math.floor(H * 0.80); y += step) {
+    for (let x = Math.floor(W * 0.12); x < Math.floor(W * 0.88); x += step) {
+      const i = (y * W + x) * 4;
+      const r = d[i], g = d[i + 1], b = d[i + 2];
+      // Standard human skin-tone detector (works across South Asian, light, medium & deep tones)
+      if (r > 75 && g > 45 && b > 30 && r > g + 6 && r > b + 16 && (r - b) < 130 && r < 245) {
+        sumX += x;
+        cnt++;
+        xs.push(x);
+        ys.push(y);
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  if (cnt < 25) {
+    // Ultimate universal portrait fallback so shirt ALWAYS renders
+    return {
+      topHeadY: Math.round(H * 0.08),
+      headPeakW: Math.round(W * 0.44),
+      neckY: Math.round(H * 0.62),
+      collarBaseY: Math.round(H * 0.69),
+      neckCenterX: W * 0.5,
+      neckWidth: Math.round(W * 0.27),
+      shoulderWidth: Math.round(W * 0.78)
+    };
+  }
+
+  xs.sort((a, b) => a - b);
+  ys.sort((a, b) => a - b);
+  const faceLeft = xs[Math.floor(xs.length * 0.08)];
+  const faceRight = xs[Math.floor(xs.length * 0.92)];
+  const faceTop = ys[Math.floor(ys.length * 0.05)];
+  const faceBot = ys[Math.floor(ys.length * 0.88)]; // bottom of chin / upper neck
+  const faceW = clamp(faceRight - faceLeft, W * 0.18, W * 0.68);
+  const faceCX = (faceLeft + faceRight) * 0.5;
+  const neckW = clamp(faceW * 0.64, W * 0.14, W * 0.44);
+  const neckY = clamp(Math.round(faceBot - faceW * 0.06), Math.round(H * 0.25), Math.round(H * 0.86));
+  const collarBaseY = clamp(Math.round(neckY + neckW * 0.18), neckY + 4, H - 1);
+
+  return {
+    topHeadY: Math.max(0, Math.round(faceTop - faceW * 0.35)),
+    headPeakW: Math.round(faceW * 1.12),
+    neckY,
+    collarBaseY,
+    neckCenterX: faceCX,
+    neckWidth: neckW,
+    shoulderWidth: Math.max(neckW * 2.8, W * 0.72)
+  };
+}
+
+/**
+ * Automatically detects the person's neck pinch, collar base, head center, and shoulder width
+ * from the HD segmentation mask (scale-invariant across close-ups, passports, selfies & waist-up photos!).
+ * Automatically falls back to skin-tone face geometry if mask has no distinct neck pinch.
+ */
+export function detectPortraitNeckGeometry(maskFloat, W, H, studioCanvas = null) {
+  if (!W || !H) return null;
+  if (!maskFloat) {
+    return studioCanvas ? detectFaceNeckFallback(studioCanvas) : null;
+  }
 
   let topHeadY = -1;
   const rowMin = new Int32Array(H).fill(-1);
@@ -136,32 +212,69 @@ export function detectPortraitNeckGeometry(maskFloat, W, H) {
       if (topHeadY < 0) topHeadY = y;
     }
   }
-  if (topHeadY < 0) return null;
+  if (topHeadY < 0) {
+    return studioCanvas ? detectFaceNeckFallback(studioCanvas) : null;
+  }
 
-  // 1. Find widest head row (ears/temples) in top 12%..42% below topHeadY
+  // Verify the mask isn't a solid full-frame block (e.g., if BG removal didn't cut out top corners)
+  if (rowW[topHeadY] > W * 0.85) {
+    return studioCanvas ? detectFaceNeckFallback(studioCanvas) : null;
+  }
+
+  // 1. Scale-invariant head peak detector: walk down from topHeadY to find the FIRST true ear-to-ear head maximum
+  //    (stops before shoulders even on waist-up or full-body selfies!)
   const personH = Math.max(100, H - topHeadY);
-  const headScanStart = Math.min(H - 1, topHeadY + Math.floor(personH * 0.14));
-  const headScanEnd = Math.min(H - 1, topHeadY + Math.floor(personH * 0.44));
+  const maxHeadScanY = Math.min(H - 1, topHeadY + Math.floor(personH * 0.48));
   let headPeakW = 0;
-  let headPeakY = headScanStart;
-  for (let y = headScanStart; y <= headScanEnd; y++) {
-    if (rowW[y] > headPeakW) {
-      headPeakW = rowW[y];
+  let headPeakY = topHeadY;
+  let sawHeadDrop = false;
+
+  for (let y = topHeadY + 4; y <= maxHeadScanY; y++) {
+    const w = rowW[y];
+    if (w <= 0) continue;
+    // Once width has grown to a real head (>12% of W) and starts narrowing cleanly into jaw/neck (<88% of peak),
+    // STOP head scan so we NEVER mistakenly measure the wider shoulders below!
+    if (headPeakW > W * 0.12 && (y - topHeadY) > headPeakW * 0.52 && w < headPeakW * 0.88) {
+      sawHeadDrop = true;
+      break;
+    }
+    // Also stop if width suddenly explodes by >1.35x (straight into shoulders/hijab without drop)
+    if (headPeakW > W * 0.14 && (y - topHeadY) > headPeakW * 0.72 && w > headPeakW * 1.32) {
+      break;
+    }
+    if (w > headPeakW) {
+      headPeakW = w;
       headPeakY = y;
     }
   }
-  if (headPeakW < W * 0.12) return null;
 
-  // 2. Find narrowest neck pinch below headPeakY (typically 42%..74% of personH)
-  const neckScanStart = Math.min(H - 1, headPeakY + Math.floor(personH * 0.12));
-  const neckScanEnd = Math.min(H - 1, topHeadY + Math.floor(personH * 0.78));
-  let neckY = Math.min(H - 1, headPeakY + Math.floor(personH * 0.28));
+  if (headPeakW < W * 0.12 || headPeakW > W * 0.90) {
+    return studioCanvas ? detectFaceNeckFallback(studioCanvas) : null;
+  }
+
+  // 2. Scale-invariant neck pinch scan strictly anchored to headPeakW (works for close-ups AND waist-up selfies!)
+  const neckScanStart = Math.min(H - 1, headPeakY + Math.max(8, Math.floor(headPeakW * 0.24)));
+  const neckScanEnd = Math.min(H - 1, headPeakY + Math.max(24, Math.floor(headPeakW * 1.15)));
+  let neckY = Math.min(H - 1, headPeakY + Math.floor(headPeakW * 0.58));
   let neckW = headPeakW;
+  let foundPinch = false;
+
   for (let y = neckScanStart; y <= neckScanEnd; y++) {
     if (rowW[y] > headPeakW * 0.22 && rowW[y] < neckW) {
       neckW = rowW[y];
       neckY = y;
+      foundPinch = true;
     }
+    // Once we've passed a clear pinch and width flares sharply into shoulders (>1.35x pinch), stop scanning
+    if (foundPinch && neckW < headPeakW * 0.88 && rowW[y] > neckW * 1.35) {
+      break;
+    }
+  }
+
+  // If silhouette had no neck pinch at all (e.g. wide hijab/long hair draping straight down to shoulders),
+  // use skin-tone face fallback so the collar still lands cleanly below the chin!
+  if (!foundPinch || (!sawHeadDrop && neckW >= headPeakW * 0.96)) {
+    return studioCanvas ? detectFaceNeckFallback(studioCanvas) : null;
   }
 
   // Average neck horizontal center around neckY
@@ -178,24 +291,23 @@ export function detectPortraitNeckGeometry(maskFloat, W, H) {
   // 3. Find where neck starts flaring into shoulders (base of neck / collar rest line)
   let collarBaseY = neckY;
   const flareTarget = neckW * 1.18;
-  for (let y = neckY; y <= Math.min(H - 1, neckY + Math.floor(personH * 0.18)); y++) {
+  for (let y = neckY; y <= Math.min(H - 1, neckY + Math.floor(headPeakW * 0.45)); y++) {
     if (rowW[y] >= flareTarget) {
       collarBaseY = y;
       break;
     }
   }
-  // If flare wasn't steep, step slightly down from neck pinch
   if (collarBaseY === neckY) {
     collarBaseY = Math.min(H - 1, neckY + Math.round(neckW * 0.16));
   }
 
   // 4. Measure real shoulder width below collarBaseY
   let shoulderW = neckW * 2.75;
-  for (let y = collarBaseY; y < Math.min(H, collarBaseY + Math.floor(personH * 0.30)); y += 2) {
+  for (let y = collarBaseY; y < Math.min(H, collarBaseY + Math.floor(headPeakW * 0.65)); y += 2) {
     if (rowW[y] > shoulderW) shoulderW = rowW[y];
   }
 
-  // Clamp neckWidth to anatomically realistic range relative to headPeakW (0.48..0.72 of headPeakW)
+  // Clamp neckWidth to anatomically realistic range relative to headPeakW (0.46..0.74 of headPeakW)
   const cleanNeckW = clamp(neckW, headPeakW * 0.46, headPeakW * 0.74);
 
   return {
@@ -222,7 +334,7 @@ export function compositeStudioOutfit(studioCanvas, maskFloat, outfitId, outfitI
 
   const W = studioCanvas.width;
   const H = studioCanvas.height;
-  const geom = detectPortraitNeckGeometry(maskFloat, W, H);
+  const geom = detectPortraitNeckGeometry(maskFloat, W, H, studioCanvas);
   if (!geom) return studioCanvas;
 
   const { offsetX = 0, offsetY = 0, scale = 1.0 } = outfitAdjust || {};
