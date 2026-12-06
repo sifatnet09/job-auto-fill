@@ -48,34 +48,11 @@ export default function PhotoMakerView({ showToast }) {
   const [dragOver, setDragOver] = useState(false);
 
   const [sourceCanvas, setSourceCanvas] = useState(null);
-  const [rawOriginalCanvas, setRawOriginalCanvas] = useState(null);
   const [maskFloat, setMaskFloat] = useState(null);
   const [originalMaskFloat, setOriginalMaskFloat] = useState(null);
   const [maskVersion, setMaskVersion] = useState(0);
   const [bgEngineLabel, setBgEngineLabel] = useState('');
   const [processingMsg, setProcessingMsg] = useState('');
-
-  // ---- 2B. AI Studio Clear Photo Mode (Optional Gemini AI + Instant Local Studio Mode) ----
-  const [geminiApiKey, setGeminiApiKey] = useState(() => localStorage.getItem('govfill_pm_gemini_key') || '');
-  const [serverHasGeminiKey, setServerHasGeminiKey] = useState(false);
-  const [autoAiMode, setAutoAiMode] = useState(() => {
-    const saved = localStorage.getItem('govfill_pm_auto_mode');
-    return saved === 'clear-photo' ? 'clear-photo' : 'local';
-  });
-  const [showAiKeyInput, setShowAiKeyInput] = useState(false);
-  const [aiGeneratingMode, setAiGeneratingMode] = useState('');
-  const [aiAppliedMode, setAiAppliedMode] = useState('');
-  const [aiErrorMsg, setAiErrorMsg] = useState('');
-
-  useEffect(() => {
-    API.getPhotoMakerAiStatus()
-      .then((res) => {
-        if (res?.serverHasKey) setServerHasGeminiKey(true);
-      })
-      .catch(() => {});
-  }, []);
-
-  const hasAnyGeminiKey = Boolean(serverHasGeminiKey || geminiApiKey.trim());
 
   // ---- 3. Studio Processing Controls ----
   const [activeToolTab, setActiveToolTab] = useState('bg'); // 'bg' | 'enhance'
@@ -194,43 +171,11 @@ export default function PhotoMakerView({ showToast }) {
   }, [mobilePortalUrl]);
 
   // Process any incoming photo (from Mobile QR, PC file, or Webcam)
-  // If a Gemini API Key is configured & Auto Mode is 'formal-shirt' or 'clear-photo', runs Gemini AI AUTOMATICALLY!
   const ingestPhotoSource = useCallback(
-    async (source, originLabel = 'Photo', opts = {}) => {
-      const { keepAsRawOriginal = true, targetBgColor = null, keepLightingNeutral = false, skipAutoAi = false } = opts;
+    async (source, originLabel = 'Photo') => {
       setProcessingMsg(`Loading ${originLabel}...`);
       try {
-        let canvas = await loadPhotoToCanvas(source, 1400);
-        let ranGeminiAuto = false;
-
-        if (keepAsRawOriginal) {
-          setRawOriginalCanvas(canvas);
-          setAiAppliedMode('');
-          setAiErrorMsg('');
-
-          // Auto-run Gemini AI Clear Studio Photo on upload when key is configured & auto mode is enabled
-          if (!skipAutoAi && hasAnyGeminiKey && autoAiMode === 'clear-photo') {
-            setProcessingMsg('Gemini AI: Generating Clear Studio Passport Photo...');
-            setAiGeneratingMode('clear-photo');
-            try {
-              const inputDataUrl = canvas.toDataURL('image/jpeg', 0.92);
-              const aiRes = await API.generateAiStudioPhoto({
-                dataUrl: inputDataUrl,
-                mode: 'clear-photo',
-                geminiApiKey: geminiApiKey.trim()
-              });
-              if (aiRes?.success && aiRes.dataUrl) {
-                canvas = await loadPhotoToCanvas(aiRes.dataUrl, 1400);
-                setAiAppliedMode('clear-photo');
-                ranGeminiAuto = true;
-              }
-            } catch (aiErr) {
-              setAiErrorMsg(`Gemini AI skipped (${aiErr.message}) — applied local studio mode instead.`);
-            } finally {
-              setAiGeneratingMode('');
-            }
-          }
-        }
+        const canvas = await loadPhotoToCanvas(source, 1400);
 
         setSourceCanvas(canvas);
         setZoom(1.0);
@@ -243,25 +188,20 @@ export default function PhotoMakerView({ showToast }) {
         setMaskFloat(null);
         setOriginalMaskFloat(null);
         setMaskVersion((v) => v + 1);
-        setBgEngineLabel(ranGeminiAuto ? 'Gemini AI Studio' : '');
+        setBgEngineLabel('');
         setRemoveBg(false);
-        if (targetBgColor) setBgColor(targetBgColor);
 
         setAutoStudioRelight(false);
         setEnhance({ brightness: 0, contrast: 0, saturation: 0, warmth: 0, skinSmooth: 0, sharpness: 0 });
 
-        showToast(
-          ranGeminiAuto
-            ? '✨ Gemini AI Passport Photo generated automatically!'
-            : `${originLabel} loaded! Click "BG Remove" if you want to remove the background.`
-        );
+        showToast(`${originLabel} loaded! Click "BG Remove" if you want to remove the background.`);
       } catch (err) {
         alert(`Failed to process photo: ${err.message}`);
       } finally {
         setProcessingMsg('');
       }
     },
-    [showToast, hasAnyGeminiKey, autoAiMode, geminiApiKey]
+    [showToast]
   );
 
   // Manual on-demand BG Remove button handler — ONLY runs when user clicks "BG Remove"!
@@ -304,85 +244,6 @@ export default function PhotoMakerView({ showToast }) {
       setBgRemoving(false);
       setProcessingMsg('');
     }
-  };
-
-  // Run Studio Clear Photo + Pure White Mode (Gemini AI if key connected, or 100% free local browser mode)
-  const handleRunAiStudioPrompt = async () => {
-    const baseCanvas = rawOriginalCanvas || sourceCanvas;
-    if (!baseCanvas || aiGeneratingMode) return;
-    setAiErrorMsg('');
-
-    const applyLocalMode = async () => {
-      let currentMask = maskFloat;
-      if (!currentMask && sourceCanvas) {
-        setBgRemoving(true);
-        setProcessingMsg('Removing background...');
-        try {
-          const seg = await generatePortraitMask(sourceCanvas, (msg) => setProcessingMsg(msg));
-          currentMask = seg.mask;
-          setMaskFloat(seg.mask);
-          setOriginalMaskFloat(new Float32Array(seg.mask));
-          setMaskVersion((v) => v + 1);
-          setBgEngineLabel(
-            seg.engine === 'isnet-hd-ai'
-              ? 'HD AI Cutout (ISNet)'
-              : seg.engine === 'mediapipe-ai'
-                ? 'AI Portrait Cutout'
-                : 'Studio Matting'
-          );
-        } finally {
-          setBgRemoving(false);
-          setProcessingMsg('');
-        }
-      }
-      setBgColor('#FFFFFF');
-      setStudioGradient(false);
-      setRemoveBg(true);
-      setAutoStudioRelight(true);
-      setEnhance({ ...AUTO_STUDIO_ENHANCE });
-      setAiAppliedMode('clear-photo');
-      showToast('✨ Clear Photo + Pure White Passport applied (100% Local — No API Key needed)!');
-    };
-
-    if (!hasAnyGeminiKey) {
-      await applyLocalMode();
-      return;
-    }
-
-    setAiGeneratingMode('clear-photo');
-    try {
-      const inputDataUrl = baseCanvas.toDataURL('image/jpeg', 0.92);
-      const res = await API.generateAiStudioPhoto({
-        dataUrl: inputDataUrl,
-        mode: 'clear-photo',
-        geminiApiKey: geminiApiKey.trim()
-      });
-      if (res?.success && res.dataUrl) {
-        setAiAppliedMode('clear-photo');
-        await ingestPhotoSource(
-          res.dataUrl,
-          'AI Clear Studio Photo',
-          { keepAsRawOriginal: false, targetBgColor: '#FFFFFF', keepLightingNeutral: true }
-        );
-        showToast('✨ Gemini AI: Clear Pure White Passport generated!');
-      }
-    } catch (err) {
-      const msg = err.message || 'AI generation failed.';
-      await applyLocalMode();
-      if (!/API Key|NO_GEMINI_KEY/i.test(msg)) {
-        setAiErrorMsg(`Gemini AI unavailable (${msg}) — applied instant 100% local Studio Clarity mode!`);
-      }
-    } finally {
-      setAiGeneratingMode('');
-    }
-  };
-
-  const handleRestoreRawOriginal = async () => {
-    if (!rawOriginalCanvas) return;
-    await ingestPhotoSource(rawOriginalCanvas.toDataURL('image/jpeg', 0.94), 'Original Photo', {
-      keepAsRawOriginal: true,
-      skipAutoAi: true
-    });
   };
 
   // Poll mobile QR relay every 2.2s while QR is active
@@ -997,71 +858,6 @@ export default function PhotoMakerView({ showToast }) {
         />
       ) : (
         <>
-      {/* STAGE 0: GEMINI AI AUTO-GENERATION MODE BAR (ACTIVE BEFORE & AFTER UPLOAD) */}
-      <div className="pm-ai-prompt-bar" style={{ marginBottom: 18 }}>
-        <div className="pm-ai-prompt-header">
-          <div>
-            <strong>
-              <i className="fa-solid fa-wand-magic-sparkles" style={{ color: '#059669' }}></i>{' '}
-              Gemini AI Auto Passport Generator (Same Quality as Gemini)
-            </strong>
-            <span className="pm-ai-prompt-sub">
-              {hasAnyGeminiKey
-                ? '✅ Gemini AI Connected — uploading any mobile or PC photo can automatically clear and enhance it into a studio passport photo!'
-                : 'Optional: Paste a Google AI Studio Gemini API Key for AI Clear Passport enhancement (works 100% free locally without a key too).'}
-            </span>
-          </div>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            <label className="nid-control-chip" style={{ background: '#ffffff' }}>
-              <span>On Upload:</span>
-              <select
-                className="form-control"
-                style={{ padding: '3px 8px', width: 'auto' }}
-                value={autoAiMode}
-                onChange={(e) => {
-                  setAutoAiMode(e.target.value);
-                  localStorage.setItem('govfill_pm_auto_mode', e.target.value);
-                }}
-              >
-                <option value="local">Instant Local Studio Cutout (No AI Key)</option>
-                <option value="clear-photo">Auto Gemini AI: Clear Studio Passport</option>
-              </select>
-            </label>
-            <button
-              type="button"
-              className={`btn btn-sm ${hasAnyGeminiKey ? 'btn-outline' : 'btn-primary'}`}
-              onClick={() => setShowAiKeyInput((v) => !v)}
-            >
-              <i className="fa-solid fa-key"></i> {serverHasGeminiKey ? 'Server AI Active' : geminiApiKey ? 'AI Key Saved' : 'Connect Gemini API Key'}
-            </button>
-          </div>
-        </div>
-
-        {showAiKeyInput && !serverHasGeminiKey && (
-          <div className="pm-ai-key-box">
-            <input
-              type="password"
-              className="form-control"
-              placeholder="Paste Google AI Studio Gemini API Key (AIza...) — saved securely in your browser"
-              value={geminiApiKey}
-              onChange={(e) => {
-                setGeminiApiKey(e.target.value);
-                localStorage.setItem('govfill_pm_gemini_key', e.target.value.trim());
-              }}
-            />
-            <a
-              href="https://aistudio.google.com/apikey"
-              target="_blank"
-              rel="noreferrer"
-              className="btn btn-sm btn-outline"
-              style={{ whiteSpace: 'nowrap', background: '#ffffff' }}
-            >
-              Get Gemini Key ↗
-            </a>
-          </div>
-        )}
-      </div>
-
       {/* STAGE 1: MOBILE QR INTEGRATION + DIRECT PC UPLOAD / WEBCAM */}
       <div className="pm-source-grid">
         {/* Dynamic Mobile QR Code Card */}
@@ -1242,78 +1038,6 @@ export default function PhotoMakerView({ showToast }) {
           </div>
 
           <div className="panel-body">
-            {/* One-Click Clear Studio Passport Bar */}
-            <div className="pm-ai-prompt-bar">
-              <div className="pm-ai-prompt-header">
-                <div>
-                  <strong><i className="fa-solid fa-wand-magic-sparkles" style={{ color: '#059669' }}></i> Studio Passport Enhancer (Clear Photo + Pure White)</strong>
-                  <span className="pm-ai-prompt-sub">One-click clear studio lighting, pure white background &amp; straight passport framing — switch to BD Studio Blue or White anytime!</span>
-                </div>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  {aiAppliedMode && (
-                    <button type="button" className="btn btn-sm btn-outline" onClick={handleRestoreRawOriginal}>
-                      <i className="fa-solid fa-rotate-left"></i> Back to Original
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-outline"
-                    onClick={() => setShowAiKeyInput((v) => !v)}
-                    title="Optional Gemini API Key for AI Studio Clarity"
-                  >
-                    <i className="fa-solid fa-key"></i> {geminiApiKey ? 'AI Key Saved' : 'Set AI Key'}
-                  </button>
-                </div>
-              </div>
-
-              <div className="pm-ai-prompt-buttons" style={{ gridTemplateColumns: '1fr' }}>
-                <button
-                  type="button"
-                  className={`pm-ai-mode-btn ${aiAppliedMode === 'clear-photo' ? 'active' : ''}`}
-                  disabled={Boolean(aiGeneratingMode)}
-                  onClick={() => handleRunAiStudioPrompt('clear-photo')}
-                >
-                  <div className="pm-ai-mode-title">
-                    <i className={`fa-solid ${aiGeneratingMode === 'clear-photo' ? 'fa-spinner fa-spin' : 'fa-wand-magic-sparkles'}`}></i>
-                    <span>Clear Photo + Pure White Passport</span>
-                  </div>
-                  <div className="pm-ai-mode-desc">
-                    &ldquo;Clear this photo, pure white background, head slightly straight, passport size photo.&rdquo;
-                  </div>
-                </button>
-              </div>
-
-              {showAiKeyInput && (
-                <div className="pm-ai-key-box">
-                  <input
-                    type="password"
-                    className="form-control"
-                    placeholder="Paste Google AI Studio Gemini API Key (AIza...) — stored locally in your browser"
-                    value={geminiApiKey}
-                    onChange={(e) => {
-                      setGeminiApiKey(e.target.value);
-                      localStorage.setItem('govfill_pm_gemini_key', e.target.value.trim());
-                    }}
-                  />
-                  <a
-                    href="https://aistudio.google.com/apikey"
-                    target="_blank"
-                    rel="noreferrer"
-                    className="btn btn-sm btn-outline"
-                    style={{ whiteSpace: 'nowrap' }}
-                  >
-                    Get Free Key ↗
-                  </a>
-                </div>
-              )}
-
-              {aiErrorMsg && (
-                <div className="alert alert-danger" style={{ marginTop: 10, marginBottom: 0, padding: '8px 12px', fontSize: 12 }}>
-                  {aiErrorMsg}
-                </div>
-              )}
-            </div>
-
             <div className="pm-editor-grid">
               {/* Left: Clean Studio Photo Preview & Mask Refine Brush */}
               <div className="pm-stage-column">
