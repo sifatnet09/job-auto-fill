@@ -168,6 +168,10 @@ export const API = {
     return data;
   },
 
+  getPhotoMakerAiStatus() {
+    return this.request('/api/photomaker/ai-status');
+  },
+
   generateAiStudioPhoto({ dataUrl, mode, customPrompt = '', geminiApiKey = '' }) {
     return this.request('/api/photomaker/ai-studio', {
       method: 'POST',

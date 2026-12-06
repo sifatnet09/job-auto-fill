@@ -54,12 +54,24 @@ export default function PhotoMakerView({ showToast }) {
   const [bgEngineLabel, setBgEngineLabel] = useState('');
   const [processingMsg, setProcessingMsg] = useState('');
 
-  // ---- 2B. AI Studio Prompt Modes (2 Exact Prompts) ----
+  // ---- 2B. AI Studio Prompt Modes (2 Exact Gemini Prompts + Auto-Run on Upload) ----
   const [geminiApiKey, setGeminiApiKey] = useState(() => localStorage.getItem('govfill_pm_gemini_key') || '');
+  const [serverHasGeminiKey, setServerHasGeminiKey] = useState(false);
+  const [autoAiMode, setAutoAiMode] = useState(() => localStorage.getItem('govfill_pm_auto_mode') || 'formal-shirt'); // 'formal-shirt' | 'clear-photo' | 'local'
   const [showAiKeyInput, setShowAiKeyInput] = useState(false);
   const [aiGeneratingMode, setAiGeneratingMode] = useState(''); // '' | 'formal-shirt' | 'clear-photo'
   const [aiAppliedMode, setAiAppliedMode] = useState(''); // '' | 'formal-shirt' | 'clear-photo'
   const [aiErrorMsg, setAiErrorMsg] = useState('');
+
+  useEffect(() => {
+    API.getPhotoMakerAiStatus()
+      .then((res) => {
+        if (res?.serverHasKey) setServerHasGeminiKey(true);
+      })
+      .catch(() => {});
+  }, []);
+
+  const hasAnyGeminiKey = Boolean(serverHasGeminiKey || geminiApiKey.trim());
 
   // ---- 3. Studio Processing Controls ----
   const [activeToolTab, setActiveToolTab] = useState('bg'); // 'bg' | 'shirt' | 'enhance' | 'crop'
@@ -162,21 +174,53 @@ export default function PhotoMakerView({ showToast }) {
   }, [mobilePortalUrl]);
 
   // Process any incoming photo (from Mobile QR, PC file, or Webcam)
+  // If a Gemini API Key is configured & Auto Mode is 'formal-shirt' or 'clear-photo', runs Gemini AI AUTOMATICALLY!
   const ingestPhotoSource = useCallback(
     async (source, originLabel = 'Photo', opts = {}) => {
-      const { keepAsRawOriginal = true, targetBgColor = null, keepLightingNeutral = false } = opts;
+      const { keepAsRawOriginal = true, targetBgColor = null, keepLightingNeutral = false, skipAutoAi = false } = opts;
       setProcessingMsg(`Loading ${originLabel}...`);
       try {
-        const canvas = await loadPhotoToCanvas(source, 1400);
-        setSourceCanvas(canvas);
+        let canvas = await loadPhotoToCanvas(source, 1400);
+        let ranGeminiAuto = false;
+
         if (keepAsRawOriginal) {
           setRawOriginalCanvas(canvas);
           setAiAppliedMode('');
           setAiErrorMsg('');
           setOutfitAdjust({ offsetX: 0, offsetY: 0, scale: 1.0 });
+
+          // Auto-run Gemini AI with the exact selected prompt on every uploaded photo when key is configured!
+          if (!skipAutoAi && hasAnyGeminiKey && (autoAiMode === 'formal-shirt' || autoAiMode === 'clear-photo')) {
+            setProcessingMsg(
+              autoAiMode === 'formal-shirt'
+                ? 'Gemini AI: Generating Formal Shirt (No Tie) Passport Photo...'
+                : 'Gemini AI: Generating Clear Studio Passport Photo...'
+            );
+            setAiGeneratingMode(autoAiMode);
+            try {
+              const inputDataUrl = canvas.toDataURL('image/jpeg', 0.92);
+              const aiRes = await API.generateAiStudioPhoto({
+                dataUrl: inputDataUrl,
+                mode: autoAiMode,
+                geminiApiKey: geminiApiKey.trim()
+              });
+              if (aiRes?.success && aiRes.dataUrl) {
+                canvas = await loadPhotoToCanvas(aiRes.dataUrl, 1400);
+                setAiAppliedMode(autoAiMode);
+                setOutfitId('none');
+                ranGeminiAuto = true;
+              }
+            } catch (aiErr) {
+              setAiErrorMsg(`Gemini AI skipped (${aiErr.message}) — applied local studio mode instead.`);
+            } finally {
+              setAiGeneratingMode('');
+            }
+          }
         } else {
           setOutfitId('none');
         }
+
+        setSourceCanvas(canvas);
         setZoom(1.0);
         setPanX(0);
         setPanY(0);
@@ -189,17 +233,20 @@ export default function PhotoMakerView({ showToast }) {
         setOriginalMaskFloat(new Float32Array(seg.mask));
         setMaskVersion((v) => v + 1);
         setBgEngineLabel(
-          seg.engine === 'isnet-hd-ai'
-            ? 'HD AI Cutout (ISNet)'
-            : seg.engine === 'mediapipe-ai'
-              ? 'AI Portrait Cutout'
-              : 'Studio Matting'
+          ranGeminiAuto
+            ? 'Gemini AI Studio'
+            : seg.engine === 'isnet-hd-ai'
+              ? 'HD AI Cutout (ISNet)'
+              : seg.engine === 'mediapipe-ai'
+                ? 'AI Portrait Cutout'
+                : 'Studio Matting'
         );
         setRemoveBg(true);
         if (targetBgColor) setBgColor(targetBgColor);
-        if (keepLightingNeutral) {
+
+        if (keepLightingNeutral || ranGeminiAuto) {
           setAutoStudioRelight(false);
-          setEnhance({ brightness: 0, contrast: 0, saturation: 0, warmth: 0, skinSmooth: 0, sharpness: 10 });
+          setEnhance({ brightness: 0, contrast: 0, saturation: 0, warmth: 0, skinSmooth: 0, sharpness: 8 });
         } else {
           setAutoStudioRelight(true);
           setEnhance({ ...AUTO_STUDIO_ENHANCE });
@@ -211,14 +258,14 @@ export default function PhotoMakerView({ showToast }) {
         setPanX(autoCrop.panX);
         setPanY(autoCrop.panY);
 
-        showToast(`${originLabel} ready!`);
+        showToast(ranGeminiAuto ? '✨ Gemini AI Passport Photo generated automatically!' : `${originLabel} ready!`);
       } catch (err) {
         alert(`Failed to process photo: ${err.message}`);
       } finally {
         setProcessingMsg('');
       }
     },
-    [showToast, sizeConfig]
+    [showToast, sizeConfig, hasAnyGeminiKey, autoAiMode, geminiApiKey]
   );
 
   // Run one of the 2 exact AI Studio Prompts:
@@ -282,7 +329,8 @@ export default function PhotoMakerView({ showToast }) {
   const handleRestoreRawOriginal = async () => {
     if (!rawOriginalCanvas) return;
     await ingestPhotoSource(rawOriginalCanvas.toDataURL('image/jpeg', 0.94), 'Original Photo', {
-      keepAsRawOriginal: true
+      keepAsRawOriginal: true,
+      skipAutoAi: true
     });
   };
 
@@ -689,6 +737,72 @@ export default function PhotoMakerView({ showToast }) {
             <button type="button" className="btn btn-primary" style={{ background: '#1d4ed8' }} onClick={handlePrintSheetNow}>
               <i className="fa-solid fa-print"></i> Print Sheet Now
             </button>
+          </div>
+        )}
+      </div>
+
+      {/* STAGE 0: GEMINI AI AUTO-GENERATION MODE BAR (ACTIVE BEFORE & AFTER UPLOAD) */}
+      <div className="pm-ai-prompt-bar" style={{ marginBottom: 18 }}>
+        <div className="pm-ai-prompt-header">
+          <div>
+            <strong>
+              <i className="fa-solid fa-wand-magic-sparkles" style={{ color: '#059669' }}></i>{' '}
+              Gemini AI Auto Passport Generator (Same Quality as Gemini)
+            </strong>
+            <span className="pm-ai-prompt-sub">
+              {hasAnyGeminiKey
+                ? '✅ Gemini AI Connected — uploading any mobile or PC photo will automatically generate a studio passport photo using your selected prompt!'
+                : 'Paste your Google AI Studio Gemini API Key once to auto-generate exact Gemini Formal Shirt & Clear Passport photos on upload.'}
+            </span>
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <label className="nid-control-chip" style={{ background: '#ffffff' }}>
+              <span>On Upload:</span>
+              <select
+                className="form-control"
+                style={{ padding: '3px 8px', width: 'auto' }}
+                value={autoAiMode}
+                onChange={(e) => {
+                  setAutoAiMode(e.target.value);
+                  localStorage.setItem('govfill_pm_auto_mode', e.target.value);
+                }}
+              >
+                <option value="formal-shirt">Auto Prompt 1: Formal Shirt (No Tie)</option>
+                <option value="clear-photo">Auto Prompt 2: Clear Photo (Keep Outfit)</option>
+                <option value="local">Local Browser Cutout Only (No AI)</option>
+              </select>
+            </label>
+            <button
+              type="button"
+              className={`btn btn-sm ${hasAnyGeminiKey ? 'btn-outline' : 'btn-primary'}`}
+              onClick={() => setShowAiKeyInput((v) => !v)}
+            >
+              <i className="fa-solid fa-key"></i> {serverHasGeminiKey ? 'Server AI Active' : geminiApiKey ? 'AI Key Saved' : 'Connect Gemini API Key'}
+            </button>
+          </div>
+        </div>
+
+        {(showAiKeyInput || !hasAnyGeminiKey) && !serverHasGeminiKey && (
+          <div className="pm-ai-key-box">
+            <input
+              type="password"
+              className="form-control"
+              placeholder="Paste Google AI Studio Gemini API Key (AIza...) — saved securely in your browser"
+              value={geminiApiKey}
+              onChange={(e) => {
+                setGeminiApiKey(e.target.value);
+                localStorage.setItem('govfill_pm_gemini_key', e.target.value.trim());
+              }}
+            />
+            <a
+              href="https://aistudio.google.com/apikey"
+              target="_blank"
+              rel="noreferrer"
+              className="btn btn-sm btn-outline"
+              style={{ whiteSpace: 'nowrap', background: '#ffffff' }}
+            >
+              Get Gemini Key ↗
+            </a>
           </div>
         )}
       </div>

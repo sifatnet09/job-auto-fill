@@ -561,6 +561,12 @@ export default {
       }
 
       // ==================== 8C. PHOTOMAKER AI STUDIO GENERATOR (2 PROMPT MODES) ====================
+      if (path === '/api/photomaker/ai-status' && method === 'GET') {
+        const decoded = await requireAuth(request, env);
+        if (!decoded) return json({ success: false, message: 'Unauthorized' }, 401);
+        return json({ success: true, serverHasKey: Boolean(env.GEMINI_API_KEY && env.GEMINI_API_KEY.trim()) });
+      }
+
       if (path === '/api/photomaker/ai-studio' && method === 'POST') {
         const decoded = await requireAuth(request, env);
         if (!decoded) return json({ success: false, message: 'Unauthorized' }, 401);
@@ -584,12 +590,17 @@ export default {
         }
 
         const PROMPT_FORMAL_SHIRT =
-          'In this photo, you will wear a shirt without a tie, the background will be pure white, your head will be slightly straight, and the photo will be a passport size photo. Preserve the exact facial identity, eyes, eyebrows, nose, mouth, ears, and hair of the person with crisp studio portrait lighting.';
+          'In this photo, you will wear a shirt without a tie, the background will be pure white, your head will be slightly straight, and the photo will be a passport size photo.';
         const PROMPT_CLEAR_PHOTO =
-          'In this photo, clear this photo, the background will be pure white, your head will be slightly straight, and the photo will be a passport size photo. Preserve the exact facial identity and original clothing of the person with sharp studio clarity and clean even lighting.';
+          'In this photo, clear this photo, the background will be pure white, your head will be slightly straight, and the photo will be a passport size photo.';
 
         const promptText = customPrompt || (mode === 'clear-photo' ? PROMPT_CLEAR_PHOTO : PROMPT_FORMAL_SHIRT);
-        const models = ['gemini-2.5-flash-image', 'gemini-2.5-flash-image-preview', 'gemini-2.0-flash-exp-image-generation'];
+        const models = [
+          'gemini-2.5-flash-image',
+          'gemini-2.5-flash-image-preview',
+          'gemini-3.1-flash-image-preview',
+          'gemini-2.0-flash-exp-image-generation'
+        ];
         let lastErr = 'Gemini image model did not return an image.';
 
         for (const model of models) {
