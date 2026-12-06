@@ -73,14 +73,15 @@ export default function PhotoMakerView({ showToast }) {
   const hasAnyGeminiKey = Boolean(serverHasGeminiKey || geminiApiKey.trim());
 
   // ---- 3. Studio Processing Controls ----
-  const [activeToolTab, setActiveToolTab] = useState('bg'); // 'bg' | 'enhance' | 'crop'
-  const [removeBg, setRemoveBg] = useState(true);
+  const [activeToolTab, setActiveToolTab] = useState('bg'); // 'bg' | 'enhance'
+  const [removeBg, setRemoveBg] = useState(false);
+  const [bgRemoving, setBgRemoving] = useState(false);
   const [bgColor, setBgColor] = useState('#1005F9');
   const [studioGradient, setStudioGradient] = useState(false);
-  const [autoStudioRelight, setAutoStudioRelight] = useState(true);
+  const [autoStudioRelight, setAutoStudioRelight] = useState(false);
   const [maskThreshold, setMaskThreshold] = useState(0.52);
   const [edgeFeather, setEdgeFeather] = useState(1);
-  const [enhance, setEnhance] = useState({ ...AUTO_STUDIO_ENHANCE });
+  const [enhance, setEnhance] = useState({ brightness: 0, contrast: 0, saturation: 0, warmth: 0, skinSmooth: 0, sharpness: 0 });
 
   // Brush refinement mode
   const [brushMode, setBrushMode] = useState('view'); // 'view' | 'erase' | 'restore'
@@ -207,32 +208,22 @@ export default function PhotoMakerView({ showToast }) {
 
         setSourceCanvas(canvas);
         setBrushMode('view');
-
-        const seg = await generatePortraitMask(canvas, (msg) => setProcessingMsg(msg));
-        setMaskFloat(seg.mask);
-        setOriginalMaskFloat(new Float32Array(seg.mask));
+        // Do NOT auto-remove background on upload — only remove BG when the user clicks "BG Remove"!
+        setMaskFloat(null);
+        setOriginalMaskFloat(null);
         setMaskVersion((v) => v + 1);
-        setBgEngineLabel(
-          ranGeminiAuto
-            ? 'Gemini AI Studio'
-            : seg.engine === 'isnet-hd-ai'
-              ? 'HD AI Cutout (ISNet)'
-              : seg.engine === 'mediapipe-ai'
-                ? 'AI Portrait Cutout'
-                : 'Studio Matting'
-        );
-        setRemoveBg(true);
+        setBgEngineLabel(ranGeminiAuto ? 'Gemini AI Studio' : '');
+        setRemoveBg(false);
         if (targetBgColor) setBgColor(targetBgColor);
 
-        if (keepLightingNeutral || ranGeminiAuto) {
-          setAutoStudioRelight(false);
-          setEnhance({ brightness: 0, contrast: 0, saturation: 0, warmth: 0, skinSmooth: 0, sharpness: 8 });
-        } else {
-          setAutoStudioRelight(true);
-          setEnhance({ ...AUTO_STUDIO_ENHANCE });
-        }
+        setAutoStudioRelight(false);
+        setEnhance({ brightness: 0, contrast: 0, saturation: 0, warmth: 0, skinSmooth: 0, sharpness: 0 });
 
-        showToast(ranGeminiAuto ? '✨ Gemini AI Passport Photo generated automatically!' : `${originLabel} ready!`);
+        showToast(
+          ranGeminiAuto
+            ? '✨ Gemini AI Passport Photo generated automatically!'
+            : `${originLabel} loaded! Click "BG Remove" if you want to remove the background.`
+        );
       } catch (err) {
         alert(`Failed to process photo: ${err.message}`);
       } finally {
@@ -242,13 +233,77 @@ export default function PhotoMakerView({ showToast }) {
     [showToast, hasAnyGeminiKey, autoAiMode, geminiApiKey]
   );
 
+  // Manual on-demand BG Remove button handler — ONLY runs when user clicks "BG Remove"!
+  const handleToggleBgRemove = async () => {
+    if (!sourceCanvas || bgRemoving) return;
+
+    if (removeBg) {
+      setRemoveBg(false);
+      setBrushMode('view');
+      showToast('Original background restored.');
+      return;
+    }
+
+    // If mask was already generated for this photo, toggle it back ON instantly!
+    if (maskFloat) {
+      setRemoveBg(true);
+      showToast('Background removed!');
+      return;
+    }
+
+    setBgRemoving(true);
+    setProcessingMsg('Removing background...');
+    try {
+      const seg = await generatePortraitMask(sourceCanvas, (msg) => setProcessingMsg(msg));
+      setMaskFloat(seg.mask);
+      setOriginalMaskFloat(new Float32Array(seg.mask));
+      setMaskVersion((v) => v + 1);
+      setBgEngineLabel(
+        seg.engine === 'isnet-hd-ai'
+          ? 'HD AI Cutout (ISNet)'
+          : seg.engine === 'mediapipe-ai'
+            ? 'AI Portrait Cutout'
+            : 'Studio Matting'
+      );
+      setRemoveBg(true);
+      showToast('Background removed cleanly!');
+    } catch (err) {
+      alert(`Background removal failed: ${err.message}`);
+    } finally {
+      setBgRemoving(false);
+      setProcessingMsg('');
+    }
+  };
+
   // Run Studio Clear Photo + Pure White Mode (Gemini AI if key connected, or 100% free local browser mode)
   const handleRunAiStudioPrompt = async () => {
     const baseCanvas = rawOriginalCanvas || sourceCanvas;
     if (!baseCanvas || aiGeneratingMode) return;
     setAiErrorMsg('');
 
-    const applyLocalMode = () => {
+    const applyLocalMode = async () => {
+      let currentMask = maskFloat;
+      if (!currentMask && sourceCanvas) {
+        setBgRemoving(true);
+        setProcessingMsg('Removing background...');
+        try {
+          const seg = await generatePortraitMask(sourceCanvas, (msg) => setProcessingMsg(msg));
+          currentMask = seg.mask;
+          setMaskFloat(seg.mask);
+          setOriginalMaskFloat(new Float32Array(seg.mask));
+          setMaskVersion((v) => v + 1);
+          setBgEngineLabel(
+            seg.engine === 'isnet-hd-ai'
+              ? 'HD AI Cutout (ISNet)'
+              : seg.engine === 'mediapipe-ai'
+                ? 'AI Portrait Cutout'
+                : 'Studio Matting'
+          );
+        } finally {
+          setBgRemoving(false);
+          setProcessingMsg('');
+        }
+      }
       setBgColor('#FFFFFF');
       setStudioGradient(false);
       setRemoveBg(true);
@@ -259,7 +314,7 @@ export default function PhotoMakerView({ showToast }) {
     };
 
     if (!hasAnyGeminiKey) {
-      applyLocalMode();
+      await applyLocalMode();
       return;
     }
 
@@ -282,7 +337,7 @@ export default function PhotoMakerView({ showToast }) {
       }
     } catch (err) {
       const msg = err.message || 'AI generation failed.';
-      applyLocalMode();
+      await applyLocalMode();
       if (!/API Key|NO_GEMINI_KEY/i.test(msg)) {
         setAiErrorMsg(`Gemini AI unavailable (${msg}) — applied instant 100% local Studio Clarity mode!`);
       }
@@ -895,7 +950,7 @@ export default function PhotoMakerView({ showToast }) {
               </div>
               <div>
                 <h2>Or Upload From PC / Webcam</h2>
-                <span className="panel-subtitle">Drop any customer photo — auto removes background in seconds</span>
+                <span className="panel-subtitle">Drop any customer photo — loads instantly; click BG Remove only when needed</span>
               </div>
             </div>
             {bgEngineLabel && (
@@ -1082,6 +1137,17 @@ export default function PhotoMakerView({ showToast }) {
                 <div className="pm-stage-mode-bar">
                   <button
                     type="button"
+                    className={`btn btn-sm ${removeBg ? 'btn-primary' : 'btn-outline'}`}
+                    style={removeBg ? { background: '#059669', borderColor: '#059669' } : { borderColor: '#059669', color: '#047857', fontWeight: 700 }}
+                    disabled={bgRemoving}
+                    onClick={handleToggleBgRemove}
+                    title="Click to remove photo background (or click again to restore original background)"
+                  >
+                    <i className={`fa-solid ${bgRemoving ? 'fa-spinner fa-spin' : 'fa-scissors'}`}></i>{' '}
+                    {bgRemoving ? 'Removing BG...' : removeBg ? 'BG Remove: ON ✓' : 'BG Remove'}
+                  </button>
+                  <button
+                    type="button"
                     className={`btn btn-sm ${brushMode === 'view' ? 'btn-primary' : 'btn-outline'}`}
                     onClick={() => setBrushMode('view')}
                   >
@@ -1157,15 +1223,31 @@ export default function PhotoMakerView({ showToast }) {
                 {activeToolTab === 'bg' && (
                   <div className="pm-control-card">
                     <div className="pm-control-row-between">
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, cursor: 'pointer' }}>
-                        <input type="checkbox" checked={removeBg} onChange={(e) => setRemoveBg(e.target.checked)} />
-                        <span>Auto Remove Background</span>
-                      </label>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${removeBg ? 'btn-primary' : 'btn-outline'}`}
+                        style={removeBg ? { background: '#059669', borderColor: '#059669' } : { borderColor: '#059669', color: '#047857', fontWeight: 700 }}
+                        disabled={bgRemoving}
+                        onClick={handleToggleBgRemove}
+                      >
+                        <i className={`fa-solid ${bgRemoving ? 'fa-spinner fa-spin' : 'fa-scissors'}`}></i>{' '}
+                        {bgRemoving ? 'Removing Background...' : removeBg ? 'BG Remove: ON (Click to Undo)' : 'BG Remove'}
+                      </button>
                       <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
                         <input type="checkbox" checked={studioGradient} onChange={(e) => setStudioGradient(e.target.checked)} disabled={!removeBg || bgColor === 'transparent'} />
                         <span>Studio Glow</span>
                       </label>
                     </div>
+                    {processingMsg && bgRemoving && (
+                      <div style={{ marginTop: 8, fontSize: 12, color: '#047857', fontWeight: 600 }}>
+                        <i className="fa-solid fa-spinner fa-spin"></i> {processingMsg}
+                      </div>
+                    )}
+                    {!removeBg && !bgRemoving && (
+                      <div style={{ marginTop: 8, fontSize: 11.5, color: '#64748b' }}>
+                        Original background kept. Click <strong>BG Remove</strong> when you want to remove &amp; replace the background.
+                      </div>
+                    )}
 
                     <div style={{ marginTop: 14 }}>
                       <label className="pm-field-label">Background Color Presets</label>
@@ -1175,7 +1257,10 @@ export default function PhotoMakerView({ showToast }) {
                             key={preset.id}
                             type="button"
                             className={`pm-swatch-btn ${bgColor === preset.color ? 'active' : ''}`}
-                            onClick={() => { setRemoveBg(true); setBgColor(preset.color); }}
+                            onClick={() => {
+                              setBgColor(preset.color);
+                              if (!removeBg) showToast(`Color set to ${preset.label} — click "BG Remove" to apply!`);
+                            }}
                             title={preset.label}
                           >
                             <span
@@ -1193,7 +1278,7 @@ export default function PhotoMakerView({ showToast }) {
                       <input
                         type="color"
                         value={bgColor === 'transparent' ? '#2574C7' : bgColor}
-                        onChange={(e) => { setRemoveBg(true); setBgColor(e.target.value); }}
+                        onChange={(e) => setBgColor(e.target.value)}
                         className="pm-color-picker"
                       />
                       <code className="code-pill">{bgColor}</code>
