@@ -94,8 +94,8 @@ export default function PhotoMakerView({ showToast }) {
 
   // ---- 4. Cropping & Framing Controls ----
   const [sizePresetId, setSizePresetId] = useState('bd_passport');
-  const [customWidthMm, setCustomWidthMm] = useState(40);
-  const [customHeightMm, setCustomHeightMm] = useState(50);
+  const [customWidthMm, setCustomWidthMm] = useState(38.1);
+  const [customHeightMm, setCustomHeightMm] = useState(48.26);
   const [zoom, setZoom] = useState(1.0);
   const [panX, setPanX] = useState(0);
   const [panY, setPanY] = useState(0);
@@ -1446,11 +1446,11 @@ export default function PhotoMakerView({ showToast }) {
                       <div className="form-row" style={{ marginTop: 12 }}>
                         <div className="form-group flex-1">
                           <label>Width (mm)</label>
-                          <input type="number" className="form-control" min={10} max={200} value={customWidthMm} onChange={(e) => setCustomWidthMm(Number(e.target.value))} />
+                          <input type="number" step="0.1" className="form-control" min={10} max={200} value={customWidthMm} onChange={(e) => setCustomWidthMm(Number(e.target.value))} />
                         </div>
                         <div className="form-group flex-1">
                           <label>Height (mm)</label>
-                          <input type="number" className="form-control" min={10} max={250} value={customHeightMm} onChange={(e) => setCustomHeightMm(Number(e.target.value))} />
+                          <input type="number" step="0.1" className="form-control" min={10} max={250} value={customHeightMm} onChange={(e) => setCustomHeightMm(Number(e.target.value))} />
                         </div>
                       </div>
                     )}
@@ -1484,7 +1484,7 @@ export default function PhotoMakerView({ showToast }) {
             <div>
               <h2>3. Print Preview &amp; Multi-Copy Sheet Layout</h2>
               <span className="panel-subtitle">
-                Paper: <strong>{sheetGrid.paper.label}</strong> • Photo: <strong>{sizeConfig.widthMm} × {sizeConfig.heightMm} mm</strong> • Capacity: <strong>{copyCount} / {sheetGrid.maxCopies} copies</strong> ({sheetGrid.cols} cols × {sheetGrid.rows} rows)
+                Paper: <strong>{sheetGrid.paper.label}</strong> • Photo: <strong>{sizeConfig.widthIn} × {sizeConfig.heightIn} in</strong> ({sizeConfig.widthMm} × {sizeConfig.heightMm} mm) • Capacity: <strong>{copyCount} / {sheetGrid.maxCopies} copies</strong> ({sheetGrid.cols} cols × {sheetGrid.rows} rows)
               </span>
             </div>
           </div>

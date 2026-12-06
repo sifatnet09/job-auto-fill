@@ -11,12 +11,12 @@ export const DPI = 300;
 export const PX_PER_MM = DPI / 25.4;
 
 export const PHOTO_SIZE_PRESETS = [
-  { id: 'bd_passport', label: 'BD Passport (40 × 50 mm)', widthMm: 40, heightMm: 50, fixedPx: null, desc: 'Standard Bangladesh Studio Passport' },
+  { id: 'bd_passport', label: 'BD Passport (1.5 × 1.9 in)', widthMm: 38.1, heightMm: 48.26, fixedPx: null, desc: '38.1 × 48.26 mm • Standard Studio Passport' },
   { id: 'icao_passport', label: 'Intl / E-Passport (35 × 45 mm)', widthMm: 35, heightMm: 45, fixedPx: null, desc: 'ICAO / Schengen / E-Passport' },
   { id: 'us_visa', label: 'US / Visa 2×2" (51 × 51 mm)', widthMm: 51, heightMm: 51, fixedPx: null, desc: 'Square 2×2 inch Visa Photo' },
   { id: 'bd_stamp', label: 'BD Stamp Size (20 × 25 mm)', widthMm: 20, heightMm: 25, fixedPx: null, desc: 'Small Stamp Photo' },
   { id: 'teletalk_300', label: 'Teletalk / Govt Job (300 × 300 px)', widthMm: 25.4, heightMm: 25.4, fixedPx: { w: 300, h: 300 }, desc: 'Exact 300×300 px Online Application' },
-  { id: 'custom', label: 'Custom Size (mm)', widthMm: 40, heightMm: 50, fixedPx: null, desc: 'Enter custom width & height in mm' }
+  { id: 'custom', label: 'Custom Size (mm)', widthMm: 38.1, heightMm: 48.26, fixedPx: null, desc: 'Enter custom width & height in mm' }
 ];
 
 export const BG_COLOR_PRESETS = [
@@ -1155,13 +1155,15 @@ export function renderStudioPhotoCanvas(sourceCanvas, maskFloat, options = {}) {
 /**
  * Computes exact output pixel dimensions for a selected photo template
  */
-export function getCropOutputDimensions(sizePresetId, customWidthMm = 40, customHeightMm = 50) {
+export function getCropOutputDimensions(sizePresetId, customWidthMm = 38.1, customHeightMm = 48.26) {
   const preset = PHOTO_SIZE_PRESETS.find(p => p.id === sizePresetId) || PHOTO_SIZE_PRESETS[0];
-  const widthMm = sizePresetId === 'custom' ? clamp(Number(customWidthMm) || 40, 10, 200) : preset.widthMm;
-  const heightMm = sizePresetId === 'custom' ? clamp(Number(customHeightMm) || 50, 10, 250) : preset.heightMm;
+  const widthMm = sizePresetId === 'custom' ? clamp(Number(customWidthMm) || 38.1, 10, 200) : preset.widthMm;
+  const heightMm = sizePresetId === 'custom' ? clamp(Number(customHeightMm) || 48.26, 10, 250) : preset.heightMm;
   const widthPx = preset.fixedPx ? preset.fixedPx.w : Math.round(widthMm * PX_PER_MM);
   const heightPx = preset.fixedPx ? preset.fixedPx.h : Math.round(heightMm * PX_PER_MM);
-  return { widthMm, heightMm, widthPx, heightPx };
+  const widthIn = Number((widthMm / 25.4).toFixed(2));
+  const heightIn = Number((heightMm / 25.4).toFixed(2));
+  return { widthMm, heightMm, widthIn, heightIn, widthPx, heightPx };
 }
 
 /**
