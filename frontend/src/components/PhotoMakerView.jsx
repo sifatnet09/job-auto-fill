@@ -93,6 +93,7 @@ export default function PhotoMakerView({ showToast }) {
 
   // ---- 5. Print Sheet Controls ----
   const [paperPresetId, setPaperPresetId] = useState('a4_portrait');
+  const [colsPerRow, setColsPerRow] = useState(0); // 0 = Auto (4 by default on A4 Landscape!)
   const [copyCount, setCopyCount] = useState(8);
   const [alignX, setAlignX] = useState('center');
   const [alignY, setAlignY] = useState('top');
@@ -106,6 +107,16 @@ export default function PhotoMakerView({ showToast }) {
 
   const [sheetPreviewUrl, setSheetPreviewUrl] = useState('');
   const sheetCanvasRef = useRef(null);
+
+  const handlePaperChange = (nextPaperId) => {
+    setPaperPresetId(nextPaperId);
+    // On A4 Landscape, default to exactly 4 photos per line (row) as requested!
+    if (nextPaperId === 'a4_landscape') {
+      setColsPerRow(4);
+    } else {
+      setColsPerRow(0);
+    }
+  };
 
   const mobilePortalUrl = useMemo(() => {
     const origin =
@@ -121,8 +132,8 @@ export default function PhotoMakerView({ showToast }) {
   );
 
   const sheetGrid = useMemo(
-    () => calculateSheetGrid(paperPresetId, sizeConfig.widthMm, sizeConfig.heightMm, marginMm, gapMm, sheetPhotoRotate),
-    [paperPresetId, sizeConfig.widthMm, sizeConfig.heightMm, marginMm, gapMm, sheetPhotoRotate]
+    () => calculateSheetGrid(paperPresetId, sizeConfig.widthMm, sizeConfig.heightMm, marginMm, gapMm, sheetPhotoRotate, colsPerRow),
+    [paperPresetId, sizeConfig.widthMm, sizeConfig.heightMm, marginMm, gapMm, sheetPhotoRotate, colsPerRow]
   );
 
   // Generate QR code locally via canvas
@@ -166,7 +177,13 @@ export default function PhotoMakerView({ showToast }) {
         setMaskFloat(seg.mask);
         setOriginalMaskFloat(new Float32Array(seg.mask));
         setMaskVersion((v) => v + 1);
-        setBgEngineLabel(seg.engine === 'mediapipe-ai' ? 'AI Portrait Cutout' : 'Studio Matting');
+        setBgEngineLabel(
+          seg.engine === 'isnet-hd-ai'
+            ? 'HD AI Cutout (ISNet)'
+            : seg.engine === 'mediapipe-ai'
+              ? 'AI Portrait Cutout'
+              : 'Studio Matting'
+        );
         setRemoveBg(true);
         if (targetBgColor) setBgColor(targetBgColor);
         if (keepLightingNeutral) {
@@ -388,6 +405,7 @@ export default function PhotoMakerView({ showToast }) {
       alignX,
       alignY,
       photoRotateDeg: sheetPhotoRotate,
+      maxColsPerRow: colsPerRow,
       showBorder,
       borderColor,
       borderPx,
@@ -406,6 +424,7 @@ export default function PhotoMakerView({ showToast }) {
     alignX,
     alignY,
     sheetPhotoRotate,
+    colsPerRow,
     showBorder,
     borderColor,
     borderPx,
@@ -1234,9 +1253,19 @@ export default function PhotoMakerView({ showToast }) {
           <div className="pm-print-toolbar">
             <label className="nid-control-chip">
               <span>Paper:</span>
-              <select className="form-control" style={{ padding: '4px 8px', width: 'auto' }} value={paperPresetId} onChange={(e) => setPaperPresetId(e.target.value)}>
+              <select className="form-control" style={{ padding: '4px 8px', width: 'auto' }} value={paperPresetId} onChange={(e) => handlePaperChange(e.target.value)}>
                 {PAPER_PRESETS.map((p) => (
                   <option key={p.id} value={p.id}>{p.label}</option>
+                ))}
+              </select>
+            </label>
+
+            <label className="nid-control-chip">
+              <span>Per Line:</span>
+              <select className="form-control" style={{ padding: '4px 8px', width: 'auto' }} value={colsPerRow} onChange={(e) => setColsPerRow(Number(e.target.value))}>
+                <option value={0}>Auto ({sheetGrid.autoCols})</option>
+                {[2, 3, 4, 5, 6, 8].filter((n) => n <= sheetGrid.autoCols).map((n) => (
+                  <option key={n} value={n}>{n} Photos / Line</option>
                 ))}
               </select>
             </label>

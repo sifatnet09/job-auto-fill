@@ -275,8 +275,18 @@ export async function loadPhotoToCanvas(source, maxDim = 1600) {
   }
 }
 
-// Singleton MediaPipe SelfieSegmenter loader (cached across photos)
+// Singleton MediaPipe SelfieSegmenter loader (Fallback #2 if ISNet ONNX is unavailable)
 let cachedSegmenterPromise = null;
+let cachedImglyModPromise = null;
+
+async function getImglyBgRemover() {
+  if (cachedImglyModPromise) return cachedImglyModPromise;
+  cachedImglyModPromise = import('@imgly/background-removal').catch((err) => {
+    cachedImglyModPromise = null;
+    throw err;
+  });
+  return cachedImglyModPromise;
+}
 
 async function getMediaPipeSegmenter() {
   if (cachedSegmenterPromise) return cachedSegmenterPromise;
@@ -428,18 +438,69 @@ function computeOfflineEdgeMask(canvas) {
 
 /**
  * Generates a high-resolution Float32Array foreground mask (0 = background, 1 = person)
- * using MediaPipe AI SelfieSegmenter with automatic offline fallback.
+ * Tier 1: @imgly/background-removal ISNet neural matting (remove.bg-grade precision on curtains/busy backgrounds!)
+ * Tier 2: MediaPipe SelfieSegmenter fallback
+ * Tier 3: Offline edge-connected studio matting fallback
  */
 export async function generatePortraitMask(sourceCanvas, onStatus = null) {
   const W = sourceCanvas.width;
   const H = sourceCanvas.height;
 
+  // Tier 1: ISNet Neural Matting (@imgly/background-removal) — 100% browser-side, cached in IndexedDB
   try {
-    if (onStatus) onStatus('Loading AI background remover...');
+    if (onStatus) onStatus('Loading HD AI background remover (ISNet)...');
+    const imgly = await getImglyBgRemover();
+    const inputBlob = await new Promise((resolve) => sourceCanvas.toBlob(resolve, 'image/jpeg', 0.94));
+    if (inputBlob && typeof imgly.removeBackground === 'function') {
+      const resultBlob = await imgly.removeBackground(inputBlob, {
+        model: 'isnet_quint8',
+        output: { format: 'image/png', quality: 1 },
+        progress: (key, current, total) => {
+          if (!onStatus) return;
+          if (total > 0 && /fetch|download/i.test(String(key))) {
+            const pct = Math.min(99, Math.round((current / total) * 100));
+            onStatus(`Loading AI cutout model (${pct}% — cached after 1st use)...`);
+          } else if (/compute|infer/i.test(String(key))) {
+            onStatus('Removing background cleanly with HD AI...');
+          }
+        }
+      });
+
+      if (resultBlob) {
+        const resUrl = URL.createObjectURL(resultBlob);
+        try {
+          const img = await new Promise((resolve, reject) => {
+            const el = new Image();
+            el.onload = () => resolve(el);
+            el.onerror = () => reject(new Error('Failed to decode cutout mask'));
+            el.src = resUrl;
+          });
+          const maskCanvas = document.createElement('canvas');
+          maskCanvas.width = W;
+          maskCanvas.height = H;
+          const mCtx = maskCanvas.getContext('2d', { willReadFrequently: true });
+          mCtx.drawImage(img, 0, 0, W, H);
+          const rgba = mCtx.getImageData(0, 0, W, H).data;
+          const mask = new Float32Array(W * H);
+          for (let i = 0, p = 0; p < W * H; i += 4, p++) {
+            mask[p] = rgba[i + 3] / 255;
+          }
+          return { mask, engine: 'isnet-hd-ai' };
+        } finally {
+          URL.revokeObjectURL(resUrl);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('ISNet HD background remover failed, trying MediaPipe fallback:', err.message);
+  }
+
+  // Tier 2: MediaPipe SelfieSegmenter fallback
+  try {
+    if (onStatus) onStatus('Loading fast AI background remover...');
     const segmenter = await getMediaPipeSegmenter();
     if (onStatus) onStatus('Removing background automatically...');
 
-    // Run segmentation on a clean downscaled input (max 640px) for speed, then upsample smoothly
     const segScale = Math.min(1, 640 / Math.max(W, H));
     const sw = Math.max(64, Math.round(W * segScale));
     const sh = Math.max(64, Math.round(H * segScale));
@@ -451,13 +512,11 @@ export async function generatePortraitMask(sourceCanvas, onStatus = null) {
     const result = segmenter.segment(segCanvas);
     const masks = result?.confidenceMasks || [];
     if (masks.length > 0) {
-      // SelfieSegmenter confidenceMasks[0] is foreground person probability (or background if index 1 exists)
       const fgMaskObj = masks.length >= 2 ? masks[1] : masks[0];
       const rawFloat = fgMaskObj.getAsFloat32Array();
       const mw = fgMaskObj.width || sw;
       const mh = fgMaskObj.height || sh;
       const copy = new Float32Array(rawFloat);
-      // Verify orientation: center of image should mostly be foreground (> edge corners)
       const centerVal = copy[Math.floor(mh * 0.5) * mw + Math.floor(mw * 0.5)] || 0;
       const cornerVal = (copy[2 * mw + 2] + copy[2 * mw + (mw - 3)]) * 0.5;
       if (cornerVal > centerVal + 0.15) {
@@ -474,6 +533,7 @@ export async function generatePortraitMask(sourceCanvas, onStatus = null) {
     console.warn('MediaPipe AI segmenter unavailable, using offline studio matting:', err.message);
   }
 
+  // Tier 3: Offline studio matting fallback
   if (onStatus) onStatus('Applying offline studio background matting...');
   return {
     mask: computeOfflineEdgeMask(sourceCanvas),
@@ -804,9 +864,9 @@ export function renderCroppedPhotoCanvas(processedCanvas, cropParams, sizeConfig
 }
 
 /**
- * Calculates how many copies fit on the chosen paper sheet (accounts for photo rotation on page!)
+ * Calculates how many copies fit on the chosen paper sheet (accounts for photo rotation & max columns per line!)
  */
-export function calculateSheetGrid(paperPresetId, photoWidthMm, photoHeightMm, marginMm = 8, gapMm = 4, photoRotateDeg = 0) {
+export function calculateSheetGrid(paperPresetId, photoWidthMm, photoHeightMm, marginMm = 8, gapMm = 4, photoRotateDeg = 0, maxColsPerRow = 0) {
   const paper = PAPER_PRESETS.find(p => p.id === paperPresetId) || PAPER_PRESETS[0];
   const rot = ((Number(photoRotateDeg) || 0) % 360 + 360) % 360;
   const swap = rot === 90 || rot === 270;
@@ -814,11 +874,13 @@ export function calculateSheetGrid(paperPresetId, photoWidthMm, photoHeightMm, m
   const effH = swap ? photoWidthMm : photoHeightMm;
   const usableW = Math.max(10, paper.widthMm - marginMm * 2);
   const usableH = Math.max(10, paper.heightMm - marginMm * 2);
-  const cols = Math.max(1, Math.floor((usableW + gapMm) / (effW + gapMm)));
+  const autoCols = Math.max(1, Math.floor((usableW + gapMm) / (effW + gapMm)));
+  const cols = maxColsPerRow > 0 ? Math.max(1, Math.min(autoCols, Number(maxColsPerRow))) : autoCols;
   const rows = Math.max(1, Math.floor((usableH + gapMm) / (effH + gapMm)));
   return {
     paper,
     cols,
+    autoCols,
     rows,
     effW,
     effH,
@@ -840,6 +902,7 @@ export function buildPhotoPrintSheetCanvas(croppedCanvas, options = {}) {
     alignX = 'center',
     alignY = 'top',
     photoRotateDeg = 0,
+    maxColsPerRow = 0,
     showBorder = true,
     borderColor = '#1e293b',
     borderPx = 2,
@@ -848,7 +911,7 @@ export function buildPhotoPrintSheetCanvas(croppedCanvas, options = {}) {
 
   const rot = ((Number(photoRotateDeg) || 0) % 360 + 360) % 360;
   const swap = rot === 90 || rot === 270;
-  const grid = calculateSheetGrid(paperPresetId, photoWidthMm, photoHeightMm, marginMm, gapMm, rot);
+  const grid = calculateSheetGrid(paperPresetId, photoWidthMm, photoHeightMm, marginMm, gapMm, rot, maxColsPerRow);
   const { paper, cols, rows, effW, effH, maxCopies } = grid;
   const sheetW = Math.round(paper.widthMm * PX_PER_MM);
   const sheetH = Math.round(paper.heightMm * PX_PER_MM);

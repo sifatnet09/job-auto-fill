@@ -18,10 +18,11 @@ node_modules/
 dist/
 .vite/
 
-# Local runtime uploads, database & large OCR binaries
+# Local runtime uploads, database & large OCR/WASM binaries
 server/uploads/
 server/data/
 server/*.traineddata
+*.wasm
 extension.zip
 
 # OS & editor files
