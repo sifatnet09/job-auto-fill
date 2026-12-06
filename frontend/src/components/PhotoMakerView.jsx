@@ -5,11 +5,9 @@ import {
   PHOTO_SIZE_PRESETS,
   BG_COLOR_PRESETS,
   PAPER_PRESETS,
-  DEFAULT_ENHANCE,
   AUTO_STUDIO_ENHANCE,
   loadPhotoToCanvas,
   generatePortraitMask,
-  computeAutoPassportCrop,
   renderStudioPhotoCanvas,
   getCropOutputDimensions,
   renderCroppedPhotoCanvas,
@@ -85,19 +83,13 @@ export default function PhotoMakerView({ showToast }) {
   const [enhance, setEnhance] = useState({ ...AUTO_STUDIO_ENHANCE });
 
   // Brush refinement mode
-  const [brushMode, setBrushMode] = useState('pan'); // 'pan' | 'erase' | 'restore'
+  const [brushMode, setBrushMode] = useState('view'); // 'view' | 'erase' | 'restore'
   const [brushSize, setBrushSize] = useState(26);
 
-  // ---- 4. Cropping & Framing Controls ----
+  // ---- 4. Output Photo Physical Size (Locked to 1.5 × 1.9 in by default, no manual crop!) ----
   const [sizePresetId, setSizePresetId] = useState('bd_passport');
-  const [customWidthMm, setCustomWidthMm] = useState(38.1);
-  const [customHeightMm, setCustomHeightMm] = useState(48.26);
-  const [zoom, setZoom] = useState(1.0);
-  const [panX, setPanX] = useState(0);
-  const [panY, setPanY] = useState(0);
-  const [rotationDeg, setRotationDeg] = useState(0);
-  const [flipX, setFlipX] = useState(false);
-  const [showFaceGuide, setShowFaceGuide] = useState(true);
+  const [customWidthMm] = useState(38.1);
+  const [customHeightMm] = useState(48.26);
 
   const cropStageRef = useRef(null);
   const dragStateRef = useRef(null);
@@ -214,12 +206,7 @@ export default function PhotoMakerView({ showToast }) {
         }
 
         setSourceCanvas(canvas);
-        setZoom(1.0);
-        setPanX(0);
-        setPanY(0);
-        setRotationDeg(0);
-        setFlipX(false);
-        setBrushMode('pan');
+        setBrushMode('view');
 
         const seg = await generatePortraitMask(canvas, (msg) => setProcessingMsg(msg));
         setMaskFloat(seg.mask);
@@ -245,12 +232,6 @@ export default function PhotoMakerView({ showToast }) {
           setEnhance({ ...AUTO_STUDIO_ENHANCE });
         }
 
-        // Auto-frame head & shoulders to exact BD Studio Passport proportions!
-        const autoCrop = computeAutoPassportCrop(seg.mask, canvas.width, canvas.height, sizeConfig);
-        setZoom(autoCrop.zoom);
-        setPanX(autoCrop.panX);
-        setPanY(autoCrop.panY);
-
         showToast(ranGeminiAuto ? '✨ Gemini AI Passport Photo generated automatically!' : `${originLabel} ready!`);
       } catch (err) {
         alert(`Failed to process photo: ${err.message}`);
@@ -258,13 +239,11 @@ export default function PhotoMakerView({ showToast }) {
         setProcessingMsg('');
       }
     },
-    [showToast, sizeConfig, hasAnyGeminiKey, autoAiMode, geminiApiKey]
+    [showToast, hasAnyGeminiKey, autoAiMode, geminiApiKey]
   );
 
-  // Run one of the 2 Studio Modes:
-  // - If Gemini API Key is connected (server or browser): calls Gemini Image AI with the exact prompt!
-  // - If NO Gemini API Key: runs 100% locally in the browser with ZERO API key needed (HD ISNet cutout + Auto Studio Relight + Photorealistic Formal Shirt + Pure White + Auto Passport Framing)!
-  const handleRunAiStudioPrompt = async (mode) => {
+  // Run Studio Clear Photo + Pure White Mode (Gemini AI if key connected, or 100% free local browser mode)
+  const handleRunAiStudioPrompt = async () => {
     const baseCanvas = rawOriginalCanvas || sourceCanvas;
     if (!baseCanvas || aiGeneratingMode) return;
     setAiErrorMsg('');
@@ -276,13 +255,6 @@ export default function PhotoMakerView({ showToast }) {
       setAutoStudioRelight(true);
       setEnhance({ ...AUTO_STUDIO_ENHANCE });
       setAiAppliedMode('clear-photo');
-      if (sourceCanvas && maskFloat) {
-        const autoCrop = computeAutoPassportCrop(maskFloat, sourceCanvas.width, sourceCanvas.height, sizeConfig);
-        setZoom(autoCrop.zoom);
-        setPanX(autoCrop.panX);
-        setPanY(autoCrop.panY);
-        setRotationDeg(0);
-      }
       showToast('✨ Clear Photo + Pure White Passport applied (100% Local — No API Key needed)!');
     };
 
@@ -418,22 +390,22 @@ export default function PhotoMakerView({ showToast }) {
     return () => clearTimeout(t);
   }, [sourceCanvas, maskFloat, maskVersion, removeBg, bgColor, studioGradient, autoStudioRelight, maskThreshold, edgeFeather, enhance]);
 
-  // Re-render cropped photo when processed canvas or crop parameters change
+  // Render exact-size studio photo directly without cropping or zooming
   useEffect(() => {
     if (!processedCanvas) {
       croppedCanvasRef.current = null;
       setCroppedPreviewUrl('');
       return;
     }
-    const cropped = renderCroppedPhotoCanvas(
+    const sized = renderCroppedPhotoCanvas(
       processedCanvas,
-      { zoom, panX, panY, rotationDeg, flipX },
+      { zoom: 1.0, panX: 0, panY: 0, rotationDeg: 0, flipX: false },
       sizeConfig,
       bgColor
     );
-    croppedCanvasRef.current = cropped;
-    setCroppedPreviewUrl(cropped.toDataURL(bgColor === 'transparent' ? 'image/png' : 'image/jpeg', 0.95));
-  }, [processedCanvas, zoom, panX, panY, rotationDeg, flipX, sizeConfig, bgColor]);
+    croppedCanvasRef.current = sized;
+    setCroppedPreviewUrl(sized.toDataURL(bgColor === 'transparent' ? 'image/png' : 'image/jpeg', 0.95));
+  }, [processedCanvas, sizeConfig, bgColor]);
 
   // Keep copyCount clamped within sheet capacity when paper/photo size changes
   useEffect(() => {
@@ -597,26 +569,15 @@ export default function PhotoMakerView({ showToast }) {
 
     const { widthPx, heightPx } = sizeConfig;
     const baseScale = Math.max(widthPx / sourceCanvas.width, heightPx / sourceCanvas.height);
-    const drawW = sourceCanvas.width * baseScale * zoom;
-    const drawH = sourceCanvas.height * baseScale * zoom;
+    const drawW = sourceCanvas.width * baseScale;
+    const drawH = sourceCanvas.height * baseScale;
 
-    // Inverse transform from cropped canvas space -> source canvas space
-    let dx = (vx - 0.5 - panX) * widthPx;
-    let dy = (vy - 0.5 - panY) * heightPx;
-    if (rotationDeg) {
-      const rad = (-rotationDeg * Math.PI) / 180;
-      const cos = Math.cos(rad);
-      const sin = Math.sin(rad);
-      const rx = dx * cos - dy * sin;
-      const ry = dx * sin + dy * cos;
-      dx = rx;
-      dy = ry;
-    }
-    if (flipX) dx = -dx;
+    const dx = (vx - 0.5) * widthPx;
+    const dy = (vy - 0.5) * heightPx;
 
     const sx = Math.round(((dx + drawW / 2) / drawW) * sourceCanvas.width);
     const sy = Math.round(((dy + drawH / 2) / drawH) * sourceCanvas.height);
-    const radiusSrc = Math.max(4, Math.round((brushSize / rect.width) * (widthPx / (baseScale * zoom))));
+    const radiusSrc = Math.max(4, Math.round((brushSize / rect.width) * (widthPx / baseScale)));
     const val = brushMode === 'erase' ? 0.0 : 1.0;
 
     const W = sourceCanvas.width;
@@ -641,18 +602,10 @@ export default function PhotoMakerView({ showToast }) {
 
   const handleStagePointerDown = (e) => {
     if (!sourceCanvas) return;
-    e.currentTarget.setPointerCapture?.(e.pointerId);
     if (brushMode === 'erase' || brushMode === 'restore') {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
       dragStateRef.current = { mode: 'brush' };
       applyBrushAtPointer(e.clientX, e.clientY);
-    } else {
-      dragStateRef.current = {
-        mode: 'pan',
-        startX: e.clientX,
-        startY: e.clientY,
-        initPanX: panX,
-        initPanY: panY
-      };
     }
   };
 
@@ -660,24 +613,11 @@ export default function PhotoMakerView({ showToast }) {
     if (!dragStateRef.current || !cropStageRef.current) return;
     if (dragStateRef.current.mode === 'brush') {
       applyBrushAtPointer(e.clientX, e.clientY);
-      return;
     }
-    const rect = cropStageRef.current.getBoundingClientRect();
-    const dx = (e.clientX - dragStateRef.current.startX) / rect.width;
-    const dy = (e.clientY - dragStateRef.current.startY) / rect.height;
-    setPanX(Math.max(-1, Math.min(1, dragStateRef.current.initPanX + dx)));
-    setPanY(Math.max(-1, Math.min(1, dragStateRef.current.initPanY + dy)));
   };
 
   const handleStagePointerUp = () => {
     dragStateRef.current = null;
-  };
-
-  const handleStageWheel = (e) => {
-    if (!sourceCanvas) return;
-    e.preventDefault();
-    const delta = e.deltaY < 0 ? 0.08 : -0.08;
-    setZoom((z) => Number(Math.max(0.5, Math.min(3.0, z + delta)).toFixed(2)));
   };
 
   // ---- Downloads & Printing ----
@@ -1029,7 +969,7 @@ export default function PhotoMakerView({ showToast }) {
         </div>
       </div>
 
-      {/* STAGE 2: STUDIO EDITOR (BACKGROUND REMOVAL + BEAUTY ENHANCEMENTS + CROP & FRAME) */}
+      {/* STAGE 2: STUDIO EDITOR (BACKGROUND REMOVAL + BEAUTY ENHANCEMENTS) */}
       {sourceCanvas && (
         <div className="panel" style={{ marginTop: 20 }}>
           <div className="panel-header">
@@ -1038,9 +978,9 @@ export default function PhotoMakerView({ showToast }) {
                 <i className="fa-solid fa-sliders"></i>
               </div>
               <div>
-                <h2>2. Background Removal, Beauty Enhance &amp; Crop Studio</h2>
+                <h2>2. Background Removal &amp; Beauty Studio</h2>
                 <span className="panel-subtitle">
-                  Output: <strong>{sizeConfig.widthMm} × {sizeConfig.heightMm} mm</strong> ({sizeConfig.widthPx} × {sizeConfig.heightPx} px @ 300 DPI)
+                  Output: <strong>{sizeConfig.widthIn} × {sizeConfig.heightIn} in</strong> ({sizeConfig.widthMm} × {sizeConfig.heightMm} mm • {sizeConfig.widthPx} × {sizeConfig.heightPx} px @ 300 DPI)
                 </span>
               </div>
             </div>
@@ -1059,13 +999,6 @@ export default function PhotoMakerView({ showToast }) {
                 onClick={() => setActiveToolTab('enhance')}
               >
                 <i className="fa-solid fa-wand-magic-sparkles"></i> Beauty &amp; Light
-              </button>
-              <button
-                type="button"
-                className={`btn btn-sm ${activeToolTab === 'crop' ? 'btn-primary' : 'btn-outline'}`}
-                onClick={() => setActiveToolTab('crop')}
-              >
-                <i className="fa-solid fa-crop-simple"></i> Size &amp; Frame
               </button>
             </div>
           </div>
@@ -1144,16 +1077,15 @@ export default function PhotoMakerView({ showToast }) {
             </div>
 
             <div className="pm-editor-grid">
-              {/* Left: Interactive Crop, Frame & Brush Refine Viewport */}
+              {/* Left: Clean Studio Photo Preview & Mask Refine Brush */}
               <div className="pm-stage-column">
                 <div className="pm-stage-mode-bar">
                   <button
                     type="button"
-                    className={`btn btn-sm ${brushMode === 'pan' ? 'btn-primary' : 'btn-outline'}`}
-                    onClick={() => setBrushMode('pan')}
-                    title="Drag to position photo inside crop frame"
+                    className={`btn btn-sm ${brushMode === 'view' ? 'btn-primary' : 'btn-outline'}`}
+                    onClick={() => setBrushMode('view')}
                   >
-                    <i className="fa-solid fa-up-down-left-right"></i> Move / Crop
+                    <i className="fa-solid fa-eye"></i> Preview
                   </button>
                   <button
                     type="button"
@@ -1169,14 +1101,18 @@ export default function PhotoMakerView({ showToast }) {
                     className={`btn btn-sm ${brushMode === 'restore' ? 'btn-primary' : 'btn-outline'}`}
                     onClick={() => setBrushMode('restore')}
                     disabled={!removeBg || !maskFloat}
-                    title="Brush over missing hair/ear/shirt to restore subject"
+                    title="Brush over missing edges to restore subject"
                   >
                     <i className="fa-solid fa-paintbrush"></i> Restore Subject
                   </button>
-                  <label className="nid-checkbox-chip" style={{ marginLeft: 'auto' }}>
-                    <input type="checkbox" checked={showFaceGuide} onChange={(e) => setShowFaceGuide(e.target.checked)} />
-                    <span>Passport Guide</span>
-                  </label>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-outline"
+                    style={{ marginLeft: 'auto' }}
+                    onClick={handleDownloadSinglePhoto}
+                  >
+                    <i className="fa-solid fa-download"></i> Single Photo
+                  </button>
                 </div>
 
                 {(brushMode === 'erase' || brushMode === 'restore') && (
@@ -1202,64 +1138,17 @@ export default function PhotoMakerView({ showToast }) {
                 <div className="pm-crop-stage-wrap">
                   <div
                     ref={cropStageRef}
-                    className={`pm-crop-viewport ${brushMode === 'pan' ? 'cursor-grab' : 'cursor-crosshair'}`}
+                    className={`pm-crop-viewport ${brushMode === 'view' ? '' : 'cursor-crosshair'}`}
                     style={{ aspectRatio: `${sizeConfig.widthMm} / ${sizeConfig.heightMm}` }}
                     onPointerDown={handleStagePointerDown}
                     onPointerMove={handleStagePointerMove}
                     onPointerUp={handleStagePointerUp}
                     onPointerCancel={handleStagePointerUp}
-                    onWheel={handleStageWheel}
                   >
                     {croppedPreviewUrl && (
-                      <img src={croppedPreviewUrl} alt="Cropped Studio Photo" draggable={false} className="pm-crop-img" />
-                    )}
-
-                    {/* Subtle Passport Head & Eye Alignment Guide */}
-                    {showFaceGuide && (
-                      <svg viewBox="0 0 100 125" preserveAspectRatio="none" className="pm-face-guide-svg">
-                        <ellipse cx="50" cy="48" rx="25" ry="31" fill="none" stroke="rgba(255,255,255,0.8)" strokeWidth="0.7" strokeDasharray="3 2" />
-                        <line x1="12" y1="44" x2="88" y2="44" stroke="rgba(16,185,129,0.85)" strokeWidth="0.6" strokeDasharray="2 2" />
-                        <line x1="50" y1="8" x2="50" y2="118" stroke="rgba(255,255,255,0.45)" strokeWidth="0.5" strokeDasharray="2 3" />
-                        <path d="M 10 112 Q 50 86 90 112" fill="none" stroke="rgba(255,255,255,0.65)" strokeWidth="0.7" strokeDasharray="3 2" />
-                      </svg>
+                      <img src={croppedPreviewUrl} alt="Studio Photo Preview" draggable={false} className="pm-crop-img" />
                     )}
                   </div>
-                </div>
-
-                <div className="pm-quick-crop-bar">
-                  <label className="pm-inline-slider">
-                    <span><i className="fa-solid fa-magnifying-glass-plus"></i> Zoom ({Math.round(zoom * 100)}%)</span>
-                    <input type="range" min={0.6} max={2.8} step={0.02} value={zoom} onChange={(e) => setZoom(Number(e.target.value))} />
-                  </label>
-                  <button type="button" className="btn btn-sm btn-outline" onClick={() => setFlipX((v) => !v)} title="Flip horizontally">
-                    <i className="fa-solid fa-left-right"></i> Flip
-                  </button>
-                  <button type="button" className="btn btn-sm btn-outline" onClick={() => setRotationDeg((r) => (r + 90) % 360)} title="Rotate 90°">
-                    <i className="fa-solid fa-rotate-right"></i> 90°
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    onClick={() => {
-                      if (!sourceCanvas || !maskFloat) return;
-                      const autoCrop = computeAutoPassportCrop(maskFloat, sourceCanvas.width, sourceCanvas.height, sizeConfig);
-                      setZoom(autoCrop.zoom);
-                      setPanX(autoCrop.panX);
-                      setPanY(autoCrop.panY);
-                      setRotationDeg(0);
-                      showToast('Auto Passport head & shoulder framing applied!');
-                    }}
-                    title="Auto center head & shoulders to exact passport framing"
-                  >
-                    <i className="fa-solid fa-user-check"></i> Auto Frame
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-outline"
-                    onClick={() => { setZoom(1.0); setPanX(0); setPanY(0); setRotationDeg(0); setFlipX(false); }}
-                  >
-                    Reset
-                  </button>
                 </div>
               </div>
 
@@ -1375,52 +1264,6 @@ export default function PhotoMakerView({ showToast }) {
                         />
                       </div>
                     ))}
-                  </div>
-                )}
-
-                {activeToolTab === 'crop' && (
-                  <div className="pm-control-card">
-                    <label className="pm-field-label">Standard Photo Size Templates</label>
-                    <div className="pm-size-grid">
-                      {PHOTO_SIZE_PRESETS.map((p) => (
-                        <button
-                          key={p.id}
-                          type="button"
-                          className={`pm-size-card ${sizePresetId === p.id ? 'active' : ''}`}
-                          onClick={() => setSizePresetId(p.id)}
-                        >
-                          <strong>{p.label}</strong>
-                          <span>{p.desc}</span>
-                        </button>
-                      ))}
-                    </div>
-
-                    {sizePresetId === 'custom' && (
-                      <div className="form-row" style={{ marginTop: 12 }}>
-                        <div className="form-group flex-1">
-                          <label>Width (mm)</label>
-                          <input type="number" step="0.1" className="form-control" min={10} max={200} value={customWidthMm} onChange={(e) => setCustomWidthMm(Number(e.target.value))} />
-                        </div>
-                        <div className="form-group flex-1">
-                          <label>Height (mm)</label>
-                          <input type="number" step="0.1" className="form-control" min={10} max={250} value={customHeightMm} onChange={(e) => setCustomHeightMm(Number(e.target.value))} />
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="pm-slider-group" style={{ marginTop: 14 }}>
-                      <label>
-                        <span>Fine Straighten / Tilt</span>
-                        <strong>{rotationDeg}°</strong>
-                      </label>
-                      <input type="range" min={-15} max={15} step={0.5} value={rotationDeg > 180 ? rotationDeg - 360 : rotationDeg} onChange={(e) => setRotationDeg(Number(e.target.value))} />
-                    </div>
-
-                    <div style={{ marginTop: 14 }}>
-                      <button type="button" className="btn btn-primary btn-block" onClick={handleDownloadSinglePhoto}>
-                        <i className="fa-solid fa-download"></i> Download Single Cropped Photo ({sizeConfig.widthPx} × {sizeConfig.heightPx} px)
-                      </button>
-                    </div>
                   </div>
                 )}
               </div>
@@ -1668,6 +1511,15 @@ export default function PhotoMakerView({ showToast }) {
               <span>Paper:</span>
               <select className="form-control" style={{ padding: '4px 8px', width: 'auto' }} value={paperPresetId} onChange={(e) => handlePaperChange(e.target.value)}>
                 {PAPER_PRESETS.map((p) => (
+                  <option key={p.id} value={p.id}>{p.label}</option>
+                ))}
+              </select>
+            </label>
+
+            <label className="nid-control-chip">
+              <span>Photo Size:</span>
+              <select className="form-control" style={{ padding: '4px 8px', width: 'auto' }} value={sizePresetId} onChange={(e) => setSizePresetId(e.target.value)}>
+                {PHOTO_SIZE_PRESETS.filter((p) => p.id !== 'custom').map((p) => (
                   <option key={p.id} value={p.id}>{p.label}</option>
                 ))}
               </select>
