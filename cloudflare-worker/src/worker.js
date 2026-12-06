@@ -560,6 +560,84 @@ export default {
         }
       }
 
+      // ==================== 8C. PHOTOMAKER AI STUDIO GENERATOR (2 PROMPT MODES) ====================
+      if (path === '/api/photomaker/ai-studio' && method === 'POST') {
+        const decoded = await requireAuth(request, env);
+        if (!decoded) return json({ success: false, message: 'Unauthorized' }, 401);
+
+        const body = await readJson(request);
+        const dataUrl = String(body.dataUrl || '');
+        const mode = String(body.mode || 'formal-shirt');
+        const customPrompt = String(body.customPrompt || '').trim();
+        const apiKey = String(body.geminiApiKey || request.headers.get('X-Gemini-Key') || env.GEMINI_API_KEY || '').trim();
+
+        const m = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+        if (!m) {
+          return json({ success: false, message: 'Invalid image data.' }, 400);
+        }
+        if (!apiKey) {
+          return json({
+            success: false,
+            code: 'NO_GEMINI_KEY',
+            message: 'Gemini API Key not configured. Enter your Google AI Studio API Key in Photomaker AI Settings.'
+          }, 400);
+        }
+
+        const PROMPT_FORMAL_SHIRT =
+          'In this photo, you will wear a shirt without a tie, the background will be pure white, your head will be slightly straight, and the photo will be a passport size photo. Preserve the exact facial identity, eyes, eyebrows, nose, mouth, ears, and hair of the person with crisp studio portrait lighting.';
+        const PROMPT_CLEAR_PHOTO =
+          'In this photo, clear this photo, the background will be pure white, your head will be slightly straight, and the photo will be a passport size photo. Preserve the exact facial identity and original clothing of the person with sharp studio clarity and clean even lighting.';
+
+        const promptText = customPrompt || (mode === 'clear-photo' ? PROMPT_CLEAR_PHOTO : PROMPT_FORMAL_SHIRT);
+        const models = ['gemini-2.5-flash-image', 'gemini-2.5-flash-image-preview', 'gemini-2.0-flash-exp-image-generation'];
+        let lastErr = 'Gemini image model did not return an image.';
+
+        for (const model of models) {
+          try {
+            const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+            const gRes = await fetch(endpoint, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                contents: [
+                  {
+                    parts: [
+                      { text: promptText },
+                      { inlineData: { mimeType: m[1], data: m[2] } }
+                    ]
+                  }
+                ],
+                generationConfig: {
+                  responseModalities: ['IMAGE', 'TEXT']
+                }
+              })
+            });
+            const gData = await gRes.json().catch(() => ({}));
+            if (!gRes.ok) {
+              lastErr = gData?.error?.message || `Gemini HTTP ${gRes.status}`;
+              continue;
+            }
+            const parts = gData?.candidates?.[0]?.content?.parts || [];
+            const imgPart = parts.find((p) => p.inlineData?.data || p.inline_data?.data);
+            const inline = imgPart?.inlineData || imgPart?.inline_data;
+            if (inline?.data) {
+              const outMime = inline.mimeType || inline.mime_type || 'image/png';
+              return json({
+                success: true,
+                modelUsed: model,
+                dataUrl: `data:${outMime};base64,${inline.data}`
+              });
+            }
+            const txtPart = parts.find((p) => p.text)?.text;
+            if (txtPart) lastErr = txtPart.slice(0, 200);
+          } catch (err) {
+            lastErr = err.message;
+          }
+        }
+
+        return json({ success: false, message: `AI Studio generation failed: ${lastErr}` }, 502);
+      }
+
       // ==================== 9. STATIC ASSETS & SPA FALLBACK ====================
       if (env.ASSETS) {
         const assetRes = await env.ASSETS.fetch(request);

@@ -166,5 +166,12 @@ export const API = {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.message || `Upload failed (${res.status})`);
     return data;
+  },
+
+  generateAiStudioPhoto({ dataUrl, mode, customPrompt = '', geminiApiKey = '' }) {
+    return this.request('/api/photomaker/ai-studio', {
+      method: 'POST',
+      body: JSON.stringify({ dataUrl, mode, customPrompt, geminiApiKey })
+    });
   }
 };

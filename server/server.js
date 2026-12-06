@@ -87,6 +87,84 @@ app.delete('/api/photomaker/session/:token', Auth.verifyToken, (req, res) => {
   res.json({ success: true });
 });
 
+// Photomaker AI Studio Generator (2 Prompt Modes: Formal Shirt without Tie / Clear Studio Photo)
+app.post('/api/photomaker/ai-studio', Auth.verifyToken, async (req, res) => {
+  try {
+    const dataUrl = String(req.body?.dataUrl || '');
+    const mode = String(req.body?.mode || 'formal-shirt');
+    const customPrompt = String(req.body?.customPrompt || '').trim();
+    const apiKey = String(req.body?.geminiApiKey || req.headers['x-gemini-key'] || process.env.GEMINI_API_KEY || '').trim();
+
+    const m = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    if (!m) {
+      return res.status(400).json({ success: false, message: 'Invalid image data.' });
+    }
+    if (!apiKey) {
+      return res.status(400).json({
+        success: false,
+        code: 'NO_GEMINI_KEY',
+        message: 'Gemini API Key not configured. Enter your Google AI Studio API Key in Photomaker AI Settings.'
+      });
+    }
+
+    const PROMPT_FORMAL_SHIRT =
+      'In this photo, you will wear a shirt without a tie, the background will be pure white, your head will be slightly straight, and the photo will be a passport size photo. Preserve the exact facial identity, eyes, eyebrows, nose, mouth, ears, and hair of the person with crisp studio portrait lighting.';
+    const PROMPT_CLEAR_PHOTO =
+      'In this photo, clear this photo, the background will be pure white, your head will be slightly straight, and the photo will be a passport size photo. Preserve the exact facial identity and original clothing of the person with sharp studio clarity and clean even lighting.';
+
+    const promptText = customPrompt || (mode === 'clear-photo' ? PROMPT_CLEAR_PHOTO : PROMPT_FORMAL_SHIRT);
+    const models = ['gemini-2.5-flash-image', 'gemini-2.5-flash-image-preview', 'gemini-2.0-flash-exp-image-generation'];
+    let lastErr = 'Gemini image model did not return an image.';
+
+    for (const model of models) {
+      try {
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+        const gRes = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  { text: promptText },
+                  { inlineData: { mimeType: m[1], data: m[2] } }
+                ]
+              }
+            ],
+            generationConfig: {
+              responseModalities: ['IMAGE', 'TEXT']
+            }
+          })
+        });
+        const gData = await gRes.json().catch(() => ({}));
+        if (!gRes.ok) {
+          lastErr = gData?.error?.message || `Gemini HTTP ${gRes.status}`;
+          continue;
+        }
+        const parts = gData?.candidates?.[0]?.content?.parts || [];
+        const imgPart = parts.find((p) => p.inlineData?.data || p.inline_data?.data);
+        const inline = imgPart?.inlineData || imgPart?.inline_data;
+        if (inline?.data) {
+          const outMime = inline.mimeType || inline.mime_type || 'image/png';
+          return res.json({
+            success: true,
+            modelUsed: model,
+            dataUrl: `data:${outMime};base64,${inline.data}`
+          });
+        }
+        const txtPart = parts.find((p) => p.text)?.text;
+        if (txtPart) lastErr = txtPart.slice(0, 200);
+      } catch (err) {
+        lastErr = err.message;
+      }
+    }
+
+    return res.status(502).json({ success: false, message: `AI Studio generation failed: ${lastErr}` });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 // Health check endpoint
 app.get('/api/health', (req, res) => {
   res.json({

@@ -44,11 +44,19 @@ export default function PhotoMakerView({ showToast }) {
   const [dragOver, setDragOver] = useState(false);
 
   const [sourceCanvas, setSourceCanvas] = useState(null);
+  const [rawOriginalCanvas, setRawOriginalCanvas] = useState(null);
   const [maskFloat, setMaskFloat] = useState(null);
   const [originalMaskFloat, setOriginalMaskFloat] = useState(null);
   const [maskVersion, setMaskVersion] = useState(0);
   const [bgEngineLabel, setBgEngineLabel] = useState('');
   const [processingMsg, setProcessingMsg] = useState('');
+
+  // ---- 2B. AI Studio Prompt Modes (2 Exact Prompts) ----
+  const [geminiApiKey, setGeminiApiKey] = useState(() => localStorage.getItem('govfill_pm_gemini_key') || '');
+  const [showAiKeyInput, setShowAiKeyInput] = useState(false);
+  const [aiGeneratingMode, setAiGeneratingMode] = useState(''); // '' | 'formal-shirt' | 'clear-photo'
+  const [aiAppliedMode, setAiAppliedMode] = useState(''); // '' | 'formal-shirt' | 'clear-photo'
+  const [aiErrorMsg, setAiErrorMsg] = useState('');
 
   // ---- 3. Studio Processing Controls ----
   const [activeToolTab, setActiveToolTab] = useState('bg'); // 'bg' | 'enhance' | 'crop'
@@ -136,11 +144,17 @@ export default function PhotoMakerView({ showToast }) {
 
   // Process any incoming photo (from Mobile QR, PC file, or Webcam)
   const ingestPhotoSource = useCallback(
-    async (source, originLabel = 'Photo') => {
+    async (source, originLabel = 'Photo', opts = {}) => {
+      const { keepAsRawOriginal = true, targetBgColor = null, keepLightingNeutral = false } = opts;
       setProcessingMsg(`Loading ${originLabel}...`);
       try {
         const canvas = await loadPhotoToCanvas(source, 1400);
         setSourceCanvas(canvas);
+        if (keepAsRawOriginal) {
+          setRawOriginalCanvas(canvas);
+          setAiAppliedMode('');
+          setAiErrorMsg('');
+        }
         setZoom(1.0);
         setPanX(0);
         setPanY(0);
@@ -154,8 +168,14 @@ export default function PhotoMakerView({ showToast }) {
         setMaskVersion((v) => v + 1);
         setBgEngineLabel(seg.engine === 'mediapipe-ai' ? 'AI Portrait Cutout' : 'Studio Matting');
         setRemoveBg(true);
-        setAutoStudioRelight(true);
-        setEnhance({ ...AUTO_STUDIO_ENHANCE });
+        if (targetBgColor) setBgColor(targetBgColor);
+        if (keepLightingNeutral) {
+          setAutoStudioRelight(false);
+          setEnhance({ brightness: 0, contrast: 0, saturation: 0, warmth: 0, skinSmooth: 0, sharpness: 10 });
+        } else {
+          setAutoStudioRelight(true);
+          setEnhance({ ...AUTO_STUDIO_ENHANCE });
+        }
 
         // Auto-frame head & shoulders to exact BD Studio Passport proportions!
         const autoCrop = computeAutoPassportCrop(seg.mask, canvas.width, canvas.height, sizeConfig);
@@ -163,7 +183,7 @@ export default function PhotoMakerView({ showToast }) {
         setPanX(autoCrop.panX);
         setPanY(autoCrop.panY);
 
-        showToast(`${originLabel} auto-framed, relit & studio background applied!`);
+        showToast(`${originLabel} ready!`);
       } catch (err) {
         alert(`Failed to process photo: ${err.message}`);
       } finally {
@@ -172,6 +192,71 @@ export default function PhotoMakerView({ showToast }) {
     },
     [showToast, sizeConfig]
   );
+
+  // Run one of the 2 exact AI Studio Prompts:
+  // 1) 'formal-shirt': Wear a shirt without a tie, pure white bg, head straight, passport size
+  // 2) 'clear-photo': Clear this photo, pure white bg, head straight, passport size
+  const handleRunAiStudioPrompt = async (mode) => {
+    const baseCanvas = rawOriginalCanvas || sourceCanvas;
+    if (!baseCanvas || aiGeneratingMode) return;
+    setAiErrorMsg('');
+
+    // If user hasn't entered a Gemini API key and picked 'clear-photo', we can still apply instant local clear+white fallback if server also has no key
+    setAiGeneratingMode(mode);
+    try {
+      const inputDataUrl = baseCanvas.toDataURL('image/jpeg', 0.92);
+      const res = await API.generateAiStudioPhoto({
+        dataUrl: inputDataUrl,
+        mode,
+        geminiApiKey: geminiApiKey.trim()
+      });
+      if (res?.success && res.dataUrl) {
+        setAiAppliedMode(mode);
+        await ingestPhotoSource(
+          res.dataUrl,
+          mode === 'formal-shirt' ? 'AI Formal Shirt Studio Photo' : 'AI Clear Studio Photo',
+          { keepAsRawOriginal: false, targetBgColor: '#FFFFFF', keepLightingNeutral: true }
+        );
+        showToast(
+          mode === 'formal-shirt'
+            ? '👔 Formal Shirt (No Tie) + Pure White Studio Passport Photo generated!'
+            : '✨ Clear Pure White Studio Passport Photo generated!'
+        );
+      }
+    } catch (err) {
+      const msg = err.message || 'AI generation failed.';
+      if (/API Key|NO_GEMINI_KEY/i.test(msg)) {
+        setShowAiKeyInput(true);
+        if (mode === 'clear-photo') {
+          // Instant local browser fallback for Clear Photo + Pure White
+          setBgColor('#FFFFFF');
+          setRemoveBg(true);
+          setAutoStudioRelight(true);
+          setEnhance({ ...AUTO_STUDIO_ENHANCE });
+          if (sourceCanvas && maskFloat) {
+            const autoCrop = computeAutoPassportCrop(maskFloat, sourceCanvas.width, sourceCanvas.height, sizeConfig);
+            setZoom(autoCrop.zoom);
+            setPanX(autoCrop.panX);
+            setPanY(autoCrop.panY);
+          }
+          setAiErrorMsg('Applied local Clear + Pure White Studio mode. For full AI reconstruction & Formal Shirt swap, paste a Gemini API Key below.');
+        } else {
+          setAiErrorMsg('To generate Formal Shirt (No Tie) via AI, enter your Google AI Studio Gemini API Key below once.');
+        }
+      } else {
+        setAiErrorMsg(msg);
+      }
+    } finally {
+      setAiGeneratingMode('');
+    }
+  };
+
+  const handleRestoreRawOriginal = async () => {
+    if (!rawOriginalCanvas) return;
+    await ingestPhotoSource(rawOriginalCanvas.toDataURL('image/jpeg', 0.94), 'Original Photo', {
+      keepAsRawOriginal: true
+    });
+  };
 
   // Poll mobile QR relay every 2.2s while QR is active
   useEffect(() => {
@@ -743,6 +828,93 @@ export default function PhotoMakerView({ showToast }) {
           </div>
 
           <div className="panel-body">
+            {/* 2-Prompt AI Studio Passport Modes Bar */}
+            <div className="pm-ai-prompt-bar">
+              <div className="pm-ai-prompt-header">
+                <div>
+                  <strong><i className="fa-solid fa-wand-magic-sparkles" style={{ color: '#059669' }}></i> AI Studio Passport Generator (2 Prompt Modes)</strong>
+                  <span className="pm-ai-prompt-sub">Choose a prompt mode — generates a pure white straight-head passport photo, then switch to BD Studio Blue or White in 1 click!</span>
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {aiAppliedMode && (
+                    <button type="button" className="btn btn-sm btn-outline" onClick={handleRestoreRawOriginal}>
+                      <i className="fa-solid fa-rotate-left"></i> Back to Original
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-outline"
+                    onClick={() => setShowAiKeyInput((v) => !v)}
+                    title="Configure Gemini API Key for AI Shirt & Studio Clarity"
+                  >
+                    <i className="fa-solid fa-key"></i> {geminiApiKey ? 'AI Key Saved' : 'Set AI Key'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="pm-ai-prompt-buttons">
+                <button
+                  type="button"
+                  className={`pm-ai-mode-btn ${aiAppliedMode === 'formal-shirt' ? 'active' : ''}`}
+                  disabled={Boolean(aiGeneratingMode)}
+                  onClick={() => handleRunAiStudioPrompt('formal-shirt')}
+                >
+                  <div className="pm-ai-mode-title">
+                    <i className={`fa-solid ${aiGeneratingMode === 'formal-shirt' ? 'fa-spinner fa-spin' : 'fa-shirt'}`}></i>
+                    <span>1. Formal Shirt (No Tie) + Pure White Passport</span>
+                  </div>
+                  <div className="pm-ai-mode-desc">
+                    &ldquo;Wear a shirt without a tie, pure white background, head slightly straight, passport size photo.&rdquo;
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  className={`pm-ai-mode-btn ${aiAppliedMode === 'clear-photo' ? 'active' : ''}`}
+                  disabled={Boolean(aiGeneratingMode)}
+                  onClick={() => handleRunAiStudioPrompt('clear-photo')}
+                >
+                  <div className="pm-ai-mode-title">
+                    <i className={`fa-solid ${aiGeneratingMode === 'clear-photo' ? 'fa-spinner fa-spin' : 'fa-sparkles fa-wand-magic-sparkles'}`}></i>
+                    <span>2. Clear Photo + Pure White Passport (Keep Outfit)</span>
+                  </div>
+                  <div className="pm-ai-mode-desc">
+                    &ldquo;Clear this photo, pure white background, head slightly straight, passport size photo.&rdquo;
+                  </div>
+                </button>
+              </div>
+
+              {showAiKeyInput && (
+                <div className="pm-ai-key-box">
+                  <input
+                    type="password"
+                    className="form-control"
+                    placeholder="Paste Google AI Studio Gemini API Key (AIza...) — stored locally in your browser"
+                    value={geminiApiKey}
+                    onChange={(e) => {
+                      setGeminiApiKey(e.target.value);
+                      localStorage.setItem('govfill_pm_gemini_key', e.target.value.trim());
+                    }}
+                  />
+                  <a
+                    href="https://aistudio.google.com/apikey"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="btn btn-sm btn-outline"
+                    style={{ whiteSpace: 'nowrap' }}
+                  >
+                    Get Free Key ↗
+                  </a>
+                </div>
+              )}
+
+              {aiErrorMsg && (
+                <div className="alert alert-danger" style={{ marginTop: 10, marginBottom: 0, padding: '8px 12px', fontSize: 12 }}>
+                  {aiErrorMsg}
+                </div>
+              )}
+            </div>
+
             <div className="pm-editor-grid">
               {/* Left: Interactive Crop, Frame & Brush Refine Viewport */}
               <div className="pm-stage-column">
