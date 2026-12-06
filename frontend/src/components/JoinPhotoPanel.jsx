@@ -19,6 +19,7 @@ function createEmptySlot() {
     removeBg: false,
     bgRemoving: false,
     autoBrightness: false,
+    enhance: { ...ZERO_ENHANCE },
     zoom: 1.0,
     panX: 0,
     panY: 0,
@@ -29,6 +30,9 @@ function createEmptySlot() {
 export default function JoinPhotoPanel({ onJointCanvasReady, onAddJointRowToSheet, showToast }) {
   const [left, setLeft] = useState(createEmptySlot);
   const [right, setRight] = useState(createEmptySlot);
+  const [activeTab, setActiveTab] = useState('bg'); // 'bg' | 'enhance'
+  const [beautyMode, setBeautyMode] = useState('double'); // 'single' | 'double'
+  const [singleSide, setSingleSide] = useState('left'); // 'left' | 'right'
   const [bgColor, setBgColor] = useState('#1005F9');
   const [studioGradient, setStudioGradient] = useState(false);
   const [bgStatusMsg, setBgStatusMsg] = useState('');
@@ -55,6 +59,7 @@ export default function JoinPhotoPanel({ onJointCanvasReady, onAddJointRowToShee
         removeBg: false,
         bgRemoving: false,
         autoBrightness: false,
+        enhance: { ...ZERO_ENHANCE },
         zoom: 1.0,
         panX: 0,
         panY: 0,
@@ -117,12 +122,12 @@ export default function JoinPhotoPanel({ onJointCanvasReady, onAddJointRowToShee
         autoStudioRelight: left.autoBrightness,
         maskThreshold: 0.52,
         edgeFeather: 1,
-        enhance: left.autoBrightness ? AUTO_STUDIO_ENHANCE : ZERO_ENHANCE
+        enhance: left.enhance || ZERO_ENHANCE
       });
       setLeftRendered(out);
     }, 25);
     return () => clearTimeout(t);
-  }, [left.sourceCanvas, left.maskFloat, left.removeBg, left.autoBrightness, bgColor]);
+  }, [left.sourceCanvas, left.maskFloat, left.removeBg, left.autoBrightness, left.enhance, bgColor]);
 
   // Render Right person studio canvas
   useEffect(() => {
@@ -138,12 +143,63 @@ export default function JoinPhotoPanel({ onJointCanvasReady, onAddJointRowToShee
         autoStudioRelight: right.autoBrightness,
         maskThreshold: 0.52,
         edgeFeather: 1,
-        enhance: right.autoBrightness ? AUTO_STUDIO_ENHANCE : ZERO_ENHANCE
+        enhance: right.enhance || ZERO_ENHANCE
       });
       setRightRendered(out);
     }, 25);
     return () => clearTimeout(t);
-  }, [right.sourceCanvas, right.maskFloat, right.removeBg, right.autoBrightness, bgColor]);
+  }, [right.sourceCanvas, right.maskFloat, right.removeBg, right.autoBrightness, right.enhance, bgColor]);
+
+  // Beauty & Light helpers supporting BOTH Single (Left or Right) and Double (Both Photos Together!)
+  const activeBeautyEnhance = beautyMode === 'single' && singleSide === 'right' ? right.enhance : left.enhance;
+  const activeBeautyAuto =
+    beautyMode === 'double'
+      ? Boolean(left.autoBrightness && right.autoBrightness)
+      : singleSide === 'right'
+        ? right.autoBrightness
+        : left.autoBrightness;
+
+  const updateBeautySlider = (key, rawVal) => {
+    const v = Number(rawVal);
+    if (beautyMode === 'double') {
+      setLeft((prev) => ({ ...prev, enhance: { ...prev.enhance, [key]: v } }));
+      setRight((prev) => ({ ...prev, enhance: { ...prev.enhance, [key]: v } }));
+    } else if (singleSide === 'left') {
+      setLeft((prev) => ({ ...prev, enhance: { ...prev.enhance, [key]: v } }));
+    } else {
+      setRight((prev) => ({ ...prev, enhance: { ...prev.enhance, [key]: v } }));
+    }
+  };
+
+  const handleToggleBeautyAuto = () => {
+    const nextOn = !activeBeautyAuto;
+    const nextEnhance = nextOn ? { ...AUTO_STUDIO_ENHANCE } : { ...ZERO_ENHANCE };
+    if (beautyMode === 'double') {
+      setLeft((prev) => ({ ...prev, autoBrightness: nextOn, enhance: { ...nextEnhance } }));
+      setRight((prev) => ({ ...prev, autoBrightness: nextOn, enhance: { ...nextEnhance } }));
+      showToast(nextOn ? '☀️ Auto Brightness ON for BOTH photos (Double Mode)!' : 'Auto Brightness OFF for both photos.');
+    } else if (singleSide === 'left') {
+      setLeft((prev) => ({ ...prev, autoBrightness: nextOn, enhance: { ...nextEnhance } }));
+      showToast(nextOn ? '☀️ Auto Brightness ON for Photo 1 (Left)!' : 'Auto Brightness OFF for Photo 1.');
+    } else {
+      setRight((prev) => ({ ...prev, autoBrightness: nextOn, enhance: { ...nextEnhance } }));
+      showToast(nextOn ? '☀️ Auto Brightness ON for Photo 2 (Right)!' : 'Auto Brightness OFF for Photo 2.');
+    }
+  };
+
+  const handleResetBeauty = () => {
+    if (beautyMode === 'double') {
+      setLeft((prev) => ({ ...prev, autoBrightness: false, enhance: { ...ZERO_ENHANCE } }));
+      setRight((prev) => ({ ...prev, autoBrightness: false, enhance: { ...ZERO_ENHANCE } }));
+      showToast('Beauty & Light reset for both photos.');
+    } else if (singleSide === 'left') {
+      setLeft((prev) => ({ ...prev, autoBrightness: false, enhance: { ...ZERO_ENHANCE } }));
+      showToast('Beauty & Light reset for Photo 1 (Left).');
+    } else {
+      setRight((prev) => ({ ...prev, autoBrightness: false, enhance: { ...ZERO_ENHANCE } }));
+      showToast('Beauty & Light reset for Photo 2 (Right).');
+    }
+  };
 
   // Render combined 300 DPI Joint Photo (1.9 × 1.5 in = 570 × 450 px)
   const buildCurrentJoint = useCallback(() => {
@@ -305,7 +361,12 @@ export default function JoinPhotoPanel({ onJointCanvasReady, onAddJointRowToShee
                 type="button"
                 className={`btn btn-sm ${slot.autoBrightness ? 'btn-primary' : 'btn-outline'}`}
                 style={slot.autoBrightness ? { background: '#d97706', borderColor: '#d97706' } : { borderColor: '#d97706', color: '#b45309', fontWeight: 700 }}
-                onClick={() => setter((prev) => ({ ...prev, autoBrightness: !prev.autoBrightness }))}
+                onClick={() =>
+                  setter((prev) => {
+                    const nextOn = !prev.autoBrightness;
+                    return { ...prev, autoBrightness: nextOn, enhance: nextOn ? { ...AUTO_STUDIO_ENHANCE } : { ...ZERO_ENHANCE } };
+                  })
+                }
               >
                 <i className="fa-solid fa-sun"></i> Auto Brightness: {slot.autoBrightness ? 'ON' : 'OFF'}
               </button>
@@ -463,44 +524,156 @@ export default function JoinPhotoPanel({ onJointCanvasReady, onAddJointRowToShee
               )}
             </div>
 
-            {/* Right: Shared Joint Studio Background Presets */}
+            {/* Right: Tabbed Joint Controls (Background + Single/Double Beauty & Light) */}
             <div className="pm-controls-column">
-              <div className="pm-control-card">
-                <div className="pm-control-row-between">
-                  <label className="pm-field-label" style={{ margin: 0 }}>Shared Joint Background Color</label>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
-                    <input type="checkbox" checked={studioGradient} onChange={(e) => setStudioGradient(e.target.checked)} />
-                    <span>Studio Glow</span>
-                  </label>
+              <div className="pm-tab-pills" style={{ marginBottom: 10 }}>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${activeTab === 'bg' ? 'btn-primary' : 'btn-outline'}`}
+                  onClick={() => setActiveTab('bg')}
+                >
+                  <i className="fa-solid fa-fill-drip"></i> Background
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${activeTab === 'enhance' ? 'btn-primary' : 'btn-outline'}`}
+                  onClick={() => setActiveTab('enhance')}
+                >
+                  <i className="fa-solid fa-wand-magic-sparkles"></i> Beauty &amp; Light
+                </button>
+              </div>
+
+              {activeTab === 'bg' && (
+                <div className="pm-control-card">
+                  <div className="pm-control-row-between">
+                    <label className="pm-field-label" style={{ margin: 0 }}>Shared Joint Background Color</label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+                      <input type="checkbox" checked={studioGradient} onChange={(e) => setStudioGradient(e.target.checked)} />
+                      <span>Studio Glow</span>
+                    </label>
+                  </div>
+                  <div style={{ fontSize: 11.5, color: '#64748b', marginTop: 4, marginBottom: 10 }}>
+                    Click <strong>BG Remove</strong> on Photo 1 &amp; Photo 2 above to seamlessly put both people on this background with zero center line.
+                  </div>
+                  <div className="pm-swatch-grid">
+                    {BG_COLOR_PRESETS.filter((p) => p.color !== 'transparent').map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={`pm-swatch-btn ${bgColor === preset.color ? 'active' : ''}`}
+                        onClick={() => setBgColor(preset.color)}
+                        title={preset.label}
+                      >
+                        <span className="pm-swatch-dot" style={{ background: preset.color }}></span>
+                        <span>{preset.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <div className="pm-custom-color-row">
+                    <label className="pm-field-label" style={{ margin: 0 }}>Custom Color:</label>
+                    <input
+                      type="color"
+                      value={bgColor}
+                      onChange={(e) => setBgColor(e.target.value)}
+                      className="pm-color-picker"
+                    />
+                    <code className="code-pill">{bgColor}</code>
+                  </div>
                 </div>
-                <div style={{ fontSize: 11.5, color: '#64748b', marginTop: 4, marginBottom: 10 }}>
-                  Click <strong>BG Remove</strong> on Photo 1 &amp; Photo 2 above to seamlessly put both people on this background with zero center line.
-                </div>
-                <div className="pm-swatch-grid">
-                  {BG_COLOR_PRESETS.filter((p) => p.color !== 'transparent').map((preset) => (
+              )}
+
+              {activeTab === 'enhance' && (
+                <div className="pm-control-card">
+                  {/* Single vs Double Beauty & Light Mode Selector */}
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
                     <button
-                      key={preset.id}
                       type="button"
-                      className={`pm-swatch-btn ${bgColor === preset.color ? 'active' : ''}`}
-                      onClick={() => setBgColor(preset.color)}
-                      title={preset.label}
+                      className={`btn btn-sm ${beautyMode === 'single' ? 'btn-primary' : 'btn-outline'}`}
+                      onClick={() => setBeautyMode('single')}
                     >
-                      <span className="pm-swatch-dot" style={{ background: preset.color }}></span>
-                      <span>{preset.label}</span>
+                      <i className="fa-solid fa-user"></i> Single
                     </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${beautyMode === 'double' ? 'btn-primary' : 'btn-outline'}`}
+                      style={beautyMode === 'double' ? { background: '#059669', borderColor: '#059669' } : { borderColor: '#059669', color: '#047857' }}
+                      onClick={() => {
+                        setBeautyMode('double');
+                        // Sync current active slider values to both photos when switching to Double
+                        const baseEnh = singleSide === 'right' ? right.enhance : left.enhance;
+                        const baseAuto = singleSide === 'right' ? right.autoBrightness : left.autoBrightness;
+                        setLeft((prev) => ({ ...prev, autoBrightness: baseAuto, enhance: { ...baseEnh } }));
+                        setRight((prev) => ({ ...prev, autoBrightness: baseAuto, enhance: { ...baseEnh } }));
+                      }}
+                    >
+                      <i className="fa-solid fa-user-group"></i> Double (Both Photos Together)
+                    </button>
+                  </div>
+
+                  {beautyMode === 'single' ? (
+                    <div style={{ display: 'flex', gap: 6, marginBottom: 12, padding: '6px 8px', background: '#eff6ff', borderRadius: 8, border: '1px solid #bfdbfe', alignItems: 'center' }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 700, color: '#1e40af' }}>Select Photo:</span>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${singleSide === 'left' ? 'btn-primary' : 'btn-outline'}`}
+                        style={{ padding: '3px 9px', fontSize: 11.5 }}
+                        onClick={() => setSingleSide('left')}
+                      >
+                        Photo 1 (Left)
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${singleSide === 'right' ? 'btn-primary' : 'btn-outline'}`}
+                        style={{ padding: '3px 9px', fontSize: 11.5 }}
+                        onClick={() => setSingleSide('right')}
+                      >
+                        Photo 2 (Right)
+                      </button>
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: 11.5, color: '#065f46', background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: 8, padding: '6px 10px', marginBottom: 12 }}>
+                      <i className="fa-solid fa-check-double"></i> <strong>Double Mode Active:</strong> Every Beauty &amp; Light slider below updates <strong>both photos together</strong>!
+                    </div>
+                  )}
+
+                  <div className="pm-control-row-between" style={{ marginBottom: 12 }}>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${activeBeautyAuto ? 'btn-primary' : 'btn-outline'}`}
+                      style={activeBeautyAuto ? { background: '#d97706', borderColor: '#d97706' } : { borderColor: '#d97706', color: '#b45309', fontWeight: 700 }}
+                      onClick={handleToggleBeautyAuto}
+                    >
+                      <i className="fa-solid fa-sun"></i> Auto Brightness: {activeBeautyAuto ? 'ON' : 'OFF'}
+                    </button>
+                    <button type="button" className="btn btn-sm btn-outline" onClick={handleResetBeauty}>
+                      Reset
+                    </button>
+                  </div>
+
+                  {[
+                    { key: 'brightness', label: 'Brightness', min: -40, max: 40 },
+                    { key: 'contrast', label: 'Contrast', min: -40, max: 40 },
+                    { key: 'saturation', label: 'Color Vibrance / Saturation', min: -40, max: 40 },
+                    { key: 'warmth', label: 'Skin Warmth', min: -30, max: 30 },
+                    { key: 'skinSmooth', label: 'Beauty Skin Smoothing', min: 0, max: 100 },
+                    { key: 'sharpness', label: 'Studio Sharpness', min: 0, max: 100 }
+                  ].map((s) => (
+                    <div key={s.key} className="pm-slider-group">
+                      <label>
+                        <span>{s.label}</span>
+                        <strong>{activeBeautyEnhance[s.key] > 0 && s.min < 0 ? `+${activeBeautyEnhance[s.key]}` : activeBeautyEnhance[s.key]}</strong>
+                      </label>
+                      <input
+                        type="range"
+                        min={s.min}
+                        max={s.max}
+                        value={activeBeautyEnhance[s.key]}
+                        onChange={(e) => updateBeautySlider(s.key, e.target.value)}
+                      />
+                    </div>
                   ))}
                 </div>
-                <div className="pm-custom-color-row">
-                  <label className="pm-field-label" style={{ margin: 0 }}>Custom Color:</label>
-                  <input
-                    type="color"
-                    value={bgColor}
-                    onChange={(e) => setBgColor(e.target.value)}
-                    className="pm-color-picker"
-                  />
-                  <code className="code-pill">{bgColor}</code>
-                </div>
-              </div>
+              )}
             </div>
           </div>
         </div>
