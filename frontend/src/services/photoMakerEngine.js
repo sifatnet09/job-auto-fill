@@ -1231,19 +1231,19 @@ export function calculateSheetGrid(paperPresetId, photoWidthMm, photoHeightMm, m
 export function buildPhotoPrintSheetCanvas(croppedCanvas, options = {}) {
   const {
     paperPresetId = 'a4_portrait',
-    photoWidthMm = 40,
-    photoHeightMm = 50,
-    copyCount = 8,
-    marginMm = 8,
-    gapMm = 4,
+    photoWidthMm = 38.1,
+    photoHeightMm = 48.26,
+    copyCount = 5,
+    marginMm = 3.5,
+    gapMm = 3,
     alignX = 'center',
     alignY = 'top',
     photoRotateDeg = 0,
     maxColsPerRow = 0,
-    showBorder = true,
+    showBorder = false,
     borderColor = '#1e293b',
     borderPx = 2,
-    showCutGuides = true
+    showCutGuides = false
   } = options;
 
   const rot = ((Number(photoRotateDeg) || 0) % 360 + 360) % 360;
@@ -1350,6 +1350,176 @@ export function buildPhotoPrintSheetCanvas(croppedCanvas, options = {}) {
   }
 
   return { canvas, paper, count, maxCopies, cols, rows };
+}
+
+/**
+ * Renders a 300 DPI multi-customer / multi-row studio print sheet (A4 or 4R):
+ * Each row has its own photo, copy count, size (mm), and independent rotation (e.g. Row 1 = 4 rotated 270°, Row 2 = 5 upright 0°).
+ */
+export function buildMultiRowPrintSheetCanvas(sheetRows = [], options = {}) {
+  const {
+    paperPresetId = 'a4_portrait',
+    marginMm = 3.5,
+    gapMm = 3,
+    alignX = 'center',
+    alignY = 'top',
+    showBorder = false,
+    borderColor = '#1e293b',
+    borderPx = 2,
+    showCutGuides = false
+  } = options;
+
+  const paper = PAPER_PRESETS.find((p) => p.id === paperPresetId) || PAPER_PRESETS[0];
+  const sheetW = Math.round(paper.widthMm * PX_PER_MM);
+  const sheetH = Math.round(paper.heightMm * PX_PER_MM);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = sheetW;
+  canvas.height = sheetH;
+  const ctx = canvas.getContext('2d');
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, sheetW, sheetH);
+
+  const usableW = Math.max(10, paper.widthMm - marginMm * 2);
+  const usableH = Math.max(10, paper.heightMm - marginMm * 2);
+  const gapPx = Math.round(gapMm * PX_PER_MM);
+  const marginPx = Math.round(marginMm * PX_PER_MM);
+
+  // Pre-compute visual lines across all rows so alignY='center' and overflow tracking are exact
+  const visualLines = [];
+  let totalRequested = 0;
+
+  for (const row of sheetRows) {
+    if (!row || !row.canvas) continue;
+    const rot = ((Number(row.rotateDeg) || 0) % 360 + 360) % 360;
+    const swap = rot === 90 || rot === 270;
+    const wMm = Number(row.widthMm) || 38.1;
+    const hMm = Number(row.heightMm) || 48.26;
+    const cellW = swap ? hMm : wMm;
+    const cellH = swap ? wMm : hMm;
+    const autoCols = Math.max(1, Math.floor((usableW + gapMm) / (cellW + gapMm)));
+    const cols = row.colsPerRow > 0 ? Math.max(1, Math.min(autoCols, Number(row.colsPerRow))) : autoCols;
+    const copies = Math.max(1, Math.round(Number(row.copies) || 1));
+    totalRequested += copies;
+
+    let rem = copies;
+    while (rem > 0) {
+      const cnt = Math.min(cols, rem);
+      visualLines.push({
+        canvas: row.canvas,
+        rot,
+        swap,
+        cellW,
+        cellH,
+        cnt,
+        cols
+      });
+      rem -= cnt;
+    }
+  }
+
+  // Fit as many lines vertically as fit inside usableH
+  const placedLines = [];
+  let totalHeightMm = 0;
+  let placedCount = 0;
+  let overflowCount = 0;
+
+  for (const line of visualLines) {
+    const nextH = totalHeightMm + (placedLines.length > 0 ? gapMm : 0) + line.cellH;
+    if (nextH <= usableH + 0.6) {
+      placedLines.push(line);
+      totalHeightMm = nextH;
+      placedCount += line.cnt;
+    } else {
+      overflowCount += line.cnt;
+    }
+  }
+
+  let cursorY = marginPx;
+  if (alignY === 'center' && totalHeightMm > 0) {
+    cursorY = Math.max(marginPx, Math.round((sheetH - totalHeightMm * PX_PER_MM) / 2));
+  }
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  for (const line of placedLines) {
+    const cardW = Math.round(line.cellW * PX_PER_MM);
+    const cardH = Math.round(line.cellH * PX_PER_MM);
+    const lineW = line.cnt * cardW + Math.max(0, line.cnt - 1) * gapPx;
+
+    let startX = marginPx;
+    if (alignX === 'center') startX = Math.round((sheetW - lineW) / 2);
+    else if (alignX === 'right') startX = Math.max(marginPx, sheetW - marginPx - lineW);
+
+    for (let c = 0; c < line.cnt; c++) {
+      const x = startX + c * (cardW + gapPx);
+      const y = cursorY;
+
+      if (line.rot === 0) {
+        ctx.drawImage(line.canvas, x, y, cardW, cardH);
+      } else {
+        ctx.save();
+        ctx.translate(x + cardW / 2, y + cardH / 2);
+        ctx.rotate((line.rot * Math.PI) / 180);
+        const dw = line.swap ? cardH : cardW;
+        const dh = line.swap ? cardW : cardH;
+        ctx.drawImage(line.canvas, -dw / 2, -dh / 2, dw, dh);
+        ctx.restore();
+      }
+
+      if (showBorder) {
+        ctx.save();
+        ctx.strokeStyle = borderColor || '#1e293b';
+        ctx.lineWidth = Math.max(1, Number(borderPx) || 2);
+        const half = ctx.lineWidth / 2;
+        ctx.strokeRect(x + half, y + half, cardW - ctx.lineWidth, cardH - ctx.lineWidth);
+        ctx.restore();
+      }
+    }
+
+    if (showCutGuides && line.cnt > 0) {
+      ctx.save();
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([10, 8]);
+      const topG = clamp(cursorY - Math.round(gapPx / 2), 4, sheetH - 4);
+      const botG = clamp(cursorY + cardH + Math.round(gapPx / 2), 4, sheetH - 4);
+      // Horizontal lines above & below this row
+      ctx.beginPath();
+      ctx.moveTo(Math.max(4, startX - 16), topG);
+      ctx.lineTo(Math.min(sheetW - 4, startX + lineW + 16), topG);
+      ctx.moveTo(Math.max(4, startX - 16), botG);
+      ctx.lineTo(Math.min(sheetW - 4, startX + lineW + 16), botG);
+      ctx.stroke();
+      // Vertical cuts between photos in this row
+      for (let c = 0; c <= line.cnt; c++) {
+        let gx;
+        if (c === 0) gx = startX - Math.round(gapPx / 2);
+        else if (c === line.cnt) gx = startX + lineW + Math.round(gapPx / 2);
+        else gx = startX + c * cardW + (c - 0.5) * gapPx;
+        gx = clamp(Math.round(gx), 4, sheetW - 4);
+        ctx.beginPath();
+        ctx.moveTo(gx, topG);
+        ctx.lineTo(gx, botG);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    cursorY += cardH + gapPx;
+  }
+
+  return {
+    canvas,
+    paper,
+    placedCount,
+    totalRequested,
+    overflowCount,
+    usedHeightMm: Number(totalHeightMm.toFixed(1)),
+    remainingHeightMm: Number(Math.max(0, usableH - totalHeightMm).toFixed(1))
+  };
 }
 
 /**

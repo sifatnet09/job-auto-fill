@@ -18,6 +18,7 @@ import {
   renderCroppedPhotoCanvas,
   calculateSheetGrid,
   buildPhotoPrintSheetCanvas,
+  buildMultiRowPrintSheetCanvas,
   buildSheetPdfBlob
 } from '../services/photoMakerEngine.js';
 
@@ -111,19 +112,24 @@ export default function PhotoMakerView({ showToast }) {
   const [croppedPreviewUrl, setCroppedPreviewUrl] = useState('');
   const croppedCanvasRef = useRef(null);
 
-  // ---- 5. Print Sheet Controls ----
+  // ---- 5. Print Sheet Controls (Single Photo Live OR Multi-Customer / Multi-Row A4 Sheet!) ----
   const [paperPresetId, setPaperPresetId] = useState('a4_portrait');
-  const [colsPerRow, setColsPerRow] = useState(0); // 0 = Auto (4 by default on A4 Landscape!)
-  const [copyCount, setCopyCount] = useState(8);
+  const [colsPerRow, setColsPerRow] = useState(0); // 0 = Auto (5 upright / 4 rotated on A4 Portrait!)
+  const [copyCount, setCopyCount] = useState(5);
   const [alignX, setAlignX] = useState('center');
   const [alignY, setAlignY] = useState('top');
   const [sheetPhotoRotate, setSheetPhotoRotate] = useState(0);
-  const [gapMm, setGapMm] = useState(4);
-  const [marginMm, setMarginMm] = useState(8);
-  const [showBorder, setShowBorder] = useState(true);
+  const [gapMm, setGapMm] = useState(3);
+  const [marginMm, setMarginMm] = useState(3.5);
+  const [showBorder, setShowBorder] = useState(false);
   const [borderColor, setBorderColor] = useState('#1e293b');
   const [borderPx, setBorderPx] = useState(2);
-  const [showCutGuides, setShowCutGuides] = useState(true);
+  const [showCutGuides, setShowCutGuides] = useState(false);
+
+  // Multi-Row A4 Sheet Queue: stack different customers' photos with independent copy counts & rotations (e.g. Row 1: 4 rotated 270°, Row 2: 5 upright 0°)
+  const [sheetRows, setSheetRows] = useState([]);
+  const [multiRowStats, setMultiRowStats] = useState(null);
+  const directRowInputRef = useRef(null);
 
   const [sheetPreviewUrl, setSheetPreviewUrl] = useState('');
   const sheetCanvasRef = useRef(null);
@@ -480,8 +486,27 @@ export default function PhotoMakerView({ showToast }) {
     setCopyCount((prev) => Math.max(1, Math.min(prev, sheetGrid.maxCopies)));
   }, [sheetGrid.maxCopies]);
 
-  // Re-render 300 DPI multi-copy print sheet
+  // Re-render 300 DPI print sheet (supports BOTH Multi-Row A4 Sheet Queue and Single-Photo Live Preview!)
   useEffect(() => {
+    if (sheetRows.length > 0) {
+      const res = buildMultiRowPrintSheetCanvas(sheetRows, {
+        paperPresetId,
+        marginMm,
+        gapMm,
+        alignX,
+        alignY,
+        showBorder,
+        borderColor,
+        borderPx,
+        showCutGuides
+      });
+      sheetCanvasRef.current = res.canvas;
+      setMultiRowStats(res);
+      setSheetPreviewUrl(res.canvas.toDataURL('image/jpeg', 0.92));
+      return;
+    }
+
+    setMultiRowStats(null);
     if (!croppedCanvasRef.current || !croppedPreviewUrl) {
       sheetCanvasRef.current = null;
       setSheetPreviewUrl('');
@@ -506,6 +531,7 @@ export default function PhotoMakerView({ showToast }) {
     sheetCanvasRef.current = canvas;
     setSheetPreviewUrl(canvas.toDataURL('image/jpeg', 0.92));
   }, [
+    sheetRows,
     croppedPreviewUrl,
     paperPresetId,
     sizeConfig.widthMm,
@@ -522,6 +548,91 @@ export default function PhotoMakerView({ showToast }) {
     borderPx,
     showCutGuides
   ]);
+
+  // ---- Multi-Row A4 Sheet Helpers ----
+  const cloneCanvasSnapshot = (src) => {
+    const c = document.createElement('canvas');
+    c.width = src.width;
+    c.height = src.height;
+    c.getContext('2d').drawImage(src, 0, 0);
+    return c;
+  };
+
+  const handleAddCurrentPhotoToSheet = (presetCopies = null, presetRotateDeg = null) => {
+    if (!croppedCanvasRef.current) {
+      showToast('Upload or scan a photo first before adding to the A4 sheet!', 'error');
+      return;
+    }
+    const snap = cloneCanvasSnapshot(croppedCanvasRef.current);
+    const thumbUrl = snap.toDataURL('image/jpeg', 0.78);
+    const copies = presetCopies != null ? presetCopies : copyCount;
+    const rotateDeg = presetRotateDeg != null ? presetRotateDeg : sheetPhotoRotate;
+    const newRow = {
+      id: `row_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      label: `Photo #${sheetRows.length + 1}`,
+      canvas: snap,
+      thumbUrl,
+      widthMm: sizeConfig.widthMm,
+      heightMm: sizeConfig.heightMm,
+      widthIn: sizeConfig.widthIn,
+      heightIn: sizeConfig.heightIn,
+      copies,
+      rotateDeg,
+      colsPerRow: 0
+    };
+    setSheetRows((prev) => [...prev, newRow]);
+    showToast(`Added Row #${sheetRows.length + 1} (${copies} copies, ${rotateDeg}°) to A4 Sheet! Upload next photo for the next row.`);
+  };
+
+  const handleAddDirectFileRow = async (file) => {
+    if (!file) return;
+    try {
+      const loaded = await loadPhotoToCanvas(file, 1400);
+      const cropped = renderCroppedPhotoCanvas(loaded, { zoom: 1.0, panX: 0, panY: 0, rotationDeg: 0, flipX: false }, sizeConfig, '#FFFFFF');
+      const thumbUrl = cropped.toDataURL('image/jpeg', 0.78);
+      const copies = sheetPhotoRotate === 90 || sheetPhotoRotate === 270 ? 4 : 5;
+      const newRow = {
+        id: `row_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        label: file.name.replace(/\.[^.]+$/, '').slice(0, 22) || `Photo #${sheetRows.length + 1}`,
+        canvas: cropped,
+        thumbUrl,
+        widthMm: sizeConfig.widthMm,
+        heightMm: sizeConfig.heightMm,
+        widthIn: sizeConfig.widthIn,
+        heightIn: sizeConfig.heightIn,
+        copies,
+        rotateDeg: sheetPhotoRotate,
+        colsPerRow: 0
+      };
+      setSheetRows((prev) => [...prev, newRow]);
+      showToast(`Added "${newRow.label}" (${copies} copies) directly to A4 Sheet!`);
+    } catch (err) {
+      alert(`Could not load photo: ${err.message}`);
+    }
+  };
+
+  const updateSheetRow = (id, patch) => {
+    setSheetRows((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
+  };
+
+  const moveSheetRow = (idx, dir) => {
+    setSheetRows((prev) => {
+      const next = [...prev];
+      const target = idx + dir;
+      if (target < 0 || target >= next.length) return prev;
+      [next[idx], next[target]] = [next[target], next[idx]];
+      return next;
+    });
+  };
+
+  const removeSheetRow = (id) => {
+    setSheetRows((prev) => prev.filter((r) => r.id !== id));
+  };
+
+  const clearSheetRows = () => {
+    setSheetRows([]);
+    showToast('Multi-row sheet queue cleared!');
+  };
 
   // Manual Mask Refine Brush stroke mapper (converts viewport pointer coords -> source image mask coords)
   const applyBrushAtPointer = (clientX, clientY) => {
@@ -710,11 +821,13 @@ export default function PhotoMakerView({ showToast }) {
     setOriginalMaskFloat(null);
     setProcessedCanvas(null);
     croppedCanvasRef.current = null;
-    sheetCanvasRef.current = null;
     setCroppedPreviewUrl('');
-    setSheetPreviewUrl('');
     setBgEngineLabel('');
-    showToast('Photomaker workspace cleared from browser memory!');
+    if (sheetRows.length === 0) {
+      sheetCanvasRef.current = null;
+      setSheetPreviewUrl('');
+    }
+    showToast('Editor cleared! Your saved A4 sheet rows (if any) are still preserved below.');
   };
 
   const updateEnhance = (k, v) => setEnhance((prev) => ({ ...prev, [k]: Number(v) }));
@@ -1476,15 +1589,28 @@ export default function PhotoMakerView({ showToast }) {
         </div>
       )}
 
-      {/* STAGE 3: MULTI-COPY PRINT SHEET PREVIEW */}
+      {/* STAGE 3: MULTI-COPY & MULTI-ROW A4 STUDIO PRINT SHEET PREVIEW */}
       <div className="panel" style={{ marginTop: 20 }}>
         <div className="panel-header">
           <div className="panel-title-group">
             <div className="panel-icon-badge"><i className="fa-solid fa-print"></i></div>
             <div>
-              <h2>3. Print Preview &amp; Multi-Copy Sheet Layout</h2>
+              <h2>3. Print Preview &amp; Multi-Photo A4 Sheet Layout</h2>
               <span className="panel-subtitle">
-                Paper: <strong>{sheetGrid.paper.label}</strong> • Photo: <strong>{sizeConfig.widthIn} × {sizeConfig.heightIn} in</strong> ({sizeConfig.widthMm} × {sizeConfig.heightMm} mm) • Capacity: <strong>{copyCount} / {sheetGrid.maxCopies} copies</strong> ({sheetGrid.cols} cols × {sheetGrid.rows} rows)
+                {sheetRows.length > 0 && multiRowStats ? (
+                  <>
+                    Paper: <strong>{multiRowStats.paper.label}</strong> • Multi-Row Mode: <strong>{sheetRows.length} photo row{sheetRows.length > 1 ? 's' : ''}</strong> ({multiRowStats.placedCount} photos placed • {multiRowStats.remainingHeightMm} mm space left)
+                    {multiRowStats.overflowCount > 0 && (
+                      <strong style={{ color: '#dc2626', marginLeft: 8 }}>
+                        ⚠ {multiRowStats.overflowCount} photo(s) overflowed page height!
+                      </strong>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    Paper: <strong>{sheetGrid.paper.label}</strong> • Photo: <strong>{sizeConfig.widthIn} × {sizeConfig.heightIn} in</strong> ({sizeConfig.widthMm} × {sizeConfig.heightMm} mm) • Capacity: <strong>{copyCount} / {sheetGrid.maxCopies} copies</strong> ({sheetGrid.cols} cols × {sheetGrid.rows} rows)
+                  </>
+                )}
               </span>
             </div>
           </div>
@@ -1505,6 +1631,197 @@ export default function PhotoMakerView({ showToast }) {
         </div>
 
         <div className="panel-body">
+          {/* MULTI-PHOTO / MULTI-ROW STUDIO SHEET COMPOSER BAR */}
+          <div className="pm-multirow-bar">
+            <div className="pm-multirow-bar-head">
+              <div>
+                <strong>
+                  <i className="fa-solid fa-layer-group" style={{ color: '#2563eb' }}></i>{' '}
+                  Multi-Photo A4 Studio Sheet (Stack Different Customers &amp; Rotations on 1 A4 Page)
+                </strong>
+                <span className="pm-multirow-sub">
+                  Add Row 1 (e.g. 4 Rotated 270°), then upload another photo &amp; add Row 2 (e.g. 5 Upright 0°) — prints all rows together on one A4 page at exact 1.5 × 1.9 in!
+                </span>
+              </div>
+              <input
+                ref={directRowInputRef}
+                type="file"
+                accept="image/*"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  if (e.target.files?.[0]) handleAddDirectFileRow(e.target.files[0]);
+                  e.target.value = '';
+                }}
+              />
+            </div>
+
+            <div className="pm-multirow-actions">
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={!croppedPreviewUrl}
+                onClick={() => handleAddCurrentPhotoToSheet(4, 270)}
+                title="Add current cropped photo as a full A4 line of 4 rotated photos (270°)"
+              >
+                <i className="fa-solid fa-plus"></i> Add Line: 4 Copies (Rotated 270°)
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                style={{ background: '#059669', borderColor: '#059669' }}
+                disabled={!croppedPreviewUrl}
+                onClick={() => handleAddCurrentPhotoToSheet(5, 0)}
+                title="Add current cropped photo as a full A4 line of 5 upright photos (0°)"
+              >
+                <i className="fa-solid fa-plus"></i> Add Line: 5 Copies (Upright 0°)
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-outline"
+                disabled={!croppedPreviewUrl}
+                onClick={() => handleAddCurrentPhotoToSheet(copyCount, sheetPhotoRotate)}
+                title="Add current cropped photo with your custom copy count & rotation"
+              >
+                <i className="fa-solid fa-plus-circle"></i> Add Custom ({copyCount} × {sheetPhotoRotate}°)
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-outline"
+                onClick={() => directRowInputRef.current?.click()}
+                title="Pick an already-ready passport photo directly from PC as a new row on A4"
+              >
+                <i className="fa-solid fa-folder-plus"></i> + Ready Photo From PC
+              </button>
+              {sheetRows.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-outline text-danger"
+                  style={{ marginLeft: 'auto' }}
+                  onClick={clearSheetRows}
+                >
+                  <i className="fa-solid fa-trash-can"></i> Clear All Rows ({sheetRows.length})
+                </button>
+              )}
+            </div>
+
+            {sheetRows.length > 0 && (
+              <div className="pm-multirow-list">
+                {sheetRows.map((row, idx) => (
+                  <div key={row.id} className="pm-multirow-item">
+                    <span className="pm-multirow-badge">Row {idx + 1}</span>
+                    <img
+                      src={row.thumbUrl}
+                      alt={row.label}
+                      className="pm-multirow-thumb"
+                      style={{ transform: `rotate(${row.rotateDeg}deg)` }}
+                    />
+                    <div className="pm-multirow-meta">
+                      <strong>{row.label}</strong>
+                      <span>{row.widthIn} × {row.heightIn} in</span>
+                    </div>
+
+                    <div className="pm-multirow-ctrl">
+                      <span>Copies:</span>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-outline"
+                        style={{ padding: '2px 7px' }}
+                        onClick={() => updateSheetRow(row.id, { copies: Math.max(1, row.copies - 1) })}
+                      >
+                        −
+                      </button>
+                      <input
+                        type="number"
+                        className="form-control"
+                        style={{ width: 52, padding: '2px 6px', textAlign: 'center' }}
+                        min={1}
+                        max={30}
+                        value={row.copies}
+                        onChange={(e) => updateSheetRow(row.id, { copies: Math.max(1, Math.min(30, Number(e.target.value) || 1)) })}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-outline"
+                        style={{ padding: '2px 7px' }}
+                        onClick={() => updateSheetRow(row.id, { copies: Math.min(30, row.copies + 1) })}
+                      >
+                        +
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${row.copies === 4 ? 'btn-primary' : 'btn-outline'}`}
+                        style={{ padding: '2px 6px' }}
+                        onClick={() => updateSheetRow(row.id, { copies: 4 })}
+                      >
+                        4
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${row.copies === 5 ? 'btn-primary' : 'btn-outline'}`}
+                        style={{ padding: '2px 6px' }}
+                        onClick={() => updateSheetRow(row.id, { copies: 5 })}
+                      >
+                        5
+                      </button>
+                    </div>
+
+                    <div className="pm-multirow-ctrl">
+                      <span>Rotate:</span>
+                      {[
+                        { deg: 0, lbl: '0° (5/L)' },
+                        { deg: 270, lbl: '270° (4/L)' },
+                        { deg: 90, lbl: '90° (4/L)' },
+                        { deg: 180, lbl: '180°' }
+                      ].map((opt) => (
+                        <button
+                          key={opt.deg}
+                          type="button"
+                          className={`btn btn-sm ${row.rotateDeg === opt.deg ? 'btn-primary' : 'btn-outline'}`}
+                          style={{ padding: '2px 7px', fontSize: 11 }}
+                          onClick={() => updateSheetRow(row.id, { rotateDeg: opt.deg })}
+                        >
+                          {opt.lbl}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="pm-multirow-reorder">
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-outline"
+                        style={{ padding: '2px 6px' }}
+                        disabled={idx === 0}
+                        onClick={() => moveSheetRow(idx, -1)}
+                        title="Move row up"
+                      >
+                        <i className="fa-solid fa-arrow-up"></i>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-outline"
+                        style={{ padding: '2px 6px' }}
+                        disabled={idx === sheetRows.length - 1}
+                        onClick={() => moveSheetRow(idx, 1)}
+                        title="Move row down"
+                      >
+                        <i className="fa-solid fa-arrow-down"></i>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-outline text-danger"
+                        style={{ padding: '2px 7px' }}
+                        onClick={() => removeSheetRow(row.id)}
+                        title="Remove row from sheet"
+                      >
+                        <i className="fa-solid fa-xmark"></i>
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           {/* Print Layout Controls Toolbar */}
           <div className="pm-print-toolbar">
             <label className="nid-control-chip">
@@ -1516,73 +1833,77 @@ export default function PhotoMakerView({ showToast }) {
               </select>
             </label>
 
-            <label className="nid-control-chip">
-              <span>Per Line:</span>
-              <select className="form-control" style={{ padding: '4px 8px', width: 'auto' }} value={colsPerRow} onChange={(e) => setColsPerRow(Number(e.target.value))}>
-                <option value={0}>Auto ({sheetGrid.autoCols})</option>
-                {[2, 3, 4, 5, 6, 8].filter((n) => n <= sheetGrid.autoCols).map((n) => (
-                  <option key={n} value={n}>{n} Photos / Line</option>
-                ))}
-              </select>
-            </label>
+            {sheetRows.length === 0 && (
+              <>
+                <label className="nid-control-chip">
+                  <span>Per Line:</span>
+                  <select className="form-control" style={{ padding: '4px 8px', width: 'auto' }} value={colsPerRow} onChange={(e) => setColsPerRow(Number(e.target.value))}>
+                    <option value={0}>Auto ({sheetGrid.autoCols})</option>
+                    {[2, 3, 4, 5, 6, 8].filter((n) => n <= sheetGrid.autoCols).map((n) => (
+                      <option key={n} value={n}>{n} Photos / Line</option>
+                    ))}
+                  </select>
+                </label>
 
-            <div className="nid-control-chip">
-              <span>Copies:</span>
-              <input
-                type="number"
-                className="form-control"
-                style={{ padding: '4px 8px', width: 64 }}
-                min={1}
-                max={sheetGrid.maxCopies}
-                value={copyCount}
-                onChange={(e) => setCopyCount(Math.max(1, Math.min(sheetGrid.maxCopies, Number(e.target.value) || 1)))}
-              />
-              {[4, 6, 8, 12, 16].filter((n) => n <= sheetGrid.maxCopies).map((n) => (
-                <button
-                  key={n}
-                  type="button"
-                  className={`btn btn-sm ${copyCount === n ? 'btn-primary' : 'btn-outline'}`}
-                  style={{ padding: '2px 7px' }}
-                  onClick={() => setCopyCount(n)}
-                >
-                  {n}
-                </button>
-              ))}
-              <button
-                type="button"
-                className={`btn btn-sm ${copyCount === sheetGrid.maxCopies ? 'btn-primary' : 'btn-outline'}`}
-                style={{ padding: '2px 7px' }}
-                onClick={() => setCopyCount(sheetGrid.maxCopies)}
-                title="Fill entire sheet"
-              >
-                Max ({sheetGrid.maxCopies})
-              </button>
-            </div>
+                <div className="nid-control-chip">
+                  <span>Copies:</span>
+                  <input
+                    type="number"
+                    className="form-control"
+                    style={{ padding: '4px 8px', width: 64 }}
+                    min={1}
+                    max={sheetGrid.maxCopies}
+                    value={copyCount}
+                    onChange={(e) => setCopyCount(Math.max(1, Math.min(sheetGrid.maxCopies, Number(e.target.value) || 1)))}
+                  />
+                  {[4, 5, 8, 10, 15].filter((n) => n <= sheetGrid.maxCopies).map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      className={`btn btn-sm ${copyCount === n ? 'btn-primary' : 'btn-outline'}`}
+                      style={{ padding: '2px 7px' }}
+                      onClick={() => setCopyCount(n)}
+                    >
+                      {n}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${copyCount === sheetGrid.maxCopies ? 'btn-primary' : 'btn-outline'}`}
+                    style={{ padding: '2px 7px' }}
+                    onClick={() => setCopyCount(sheetGrid.maxCopies)}
+                    title="Fill entire sheet"
+                  >
+                    Max ({sheetGrid.maxCopies})
+                  </button>
+                </div>
 
-            <div className="nid-control-chip">
-              <span>Photo Rotate:</span>
-              {[0, 90, 180, 270].map((deg) => (
-                <button
-                  key={deg}
-                  type="button"
-                  className={`btn btn-sm ${sheetPhotoRotate === deg ? 'btn-primary' : 'btn-outline'}`}
-                  style={{ padding: '2px 7px' }}
-                  onClick={() => setSheetPhotoRotate(deg)}
-                  title={`Rotate photos ${deg}° on the print page`}
-                >
-                  {deg}°
-                </button>
-              ))}
-              <button
-                type="button"
-                className="btn btn-sm btn-outline"
-                style={{ padding: '2px 8px' }}
-                onClick={() => setSheetPhotoRotate((r) => (r + 90) % 360)}
-                title="Rotate all photos 90° clockwise on page"
-              >
-                <i className="fa-solid fa-rotate-right"></i>
-              </button>
-            </div>
+                <div className="nid-control-chip">
+                  <span>Photo Rotate:</span>
+                  {[0, 90, 180, 270].map((deg) => (
+                    <button
+                      key={deg}
+                      type="button"
+                      className={`btn btn-sm ${sheetPhotoRotate === deg ? 'btn-primary' : 'btn-outline'}`}
+                      style={{ padding: '2px 7px' }}
+                      onClick={() => setSheetPhotoRotate(deg)}
+                      title={`Rotate photos ${deg}° on the print page`}
+                    >
+                      {deg}°
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-outline"
+                    style={{ padding: '2px 8px' }}
+                    onClick={() => setSheetPhotoRotate((r) => (r + 90) % 360)}
+                    title="Rotate all photos 90° clockwise on page"
+                  >
+                    <i className="fa-solid fa-rotate-right"></i>
+                  </button>
+                </div>
+              </>
+            )}
 
             <label className="nid-control-chip">
               <span>Align:</span>
@@ -1602,7 +1923,8 @@ export default function PhotoMakerView({ showToast }) {
               <select className="form-control" style={{ padding: '4px 8px', width: 'auto' }} value={gapMm} onChange={(e) => setGapMm(Number(e.target.value))}>
                 <option value={0}>0 mm (Flush)</option>
                 <option value={2}>2 mm</option>
-                <option value={4}>4 mm (Standard)</option>
+                <option value={3}>3 mm (Studio)</option>
+                <option value={4}>4 mm</option>
                 <option value={6}>6 mm</option>
                 <option value={8}>8 mm</option>
               </select>
@@ -1611,6 +1933,7 @@ export default function PhotoMakerView({ showToast }) {
             <label className="nid-control-chip">
               <span>Margin:</span>
               <select className="form-control" style={{ padding: '4px 8px', width: 'auto' }} value={marginMm} onChange={(e) => setMarginMm(Number(e.target.value))}>
+                <option value={3.5}>3.5 mm (Studio 5/4 Fit)</option>
                 <option value={4}>4 mm</option>
                 <option value={6}>6 mm</option>
                 <option value={8}>8 mm</option>
