@@ -5,15 +5,12 @@ import {
   PHOTO_SIZE_PRESETS,
   BG_COLOR_PRESETS,
   PAPER_PRESETS,
-  OUTFIT_PRESETS,
   DEFAULT_ENHANCE,
   AUTO_STUDIO_ENHANCE,
   loadPhotoToCanvas,
-  loadOutfitImage,
   generatePortraitMask,
   computeAutoPassportCrop,
   renderStudioPhotoCanvas,
-  compositeStudioOutfit,
   getCropOutputDimensions,
   renderCroppedPhotoCanvas,
   calculateSheetGrid,
@@ -55,13 +52,16 @@ export default function PhotoMakerView({ showToast }) {
   const [bgEngineLabel, setBgEngineLabel] = useState('');
   const [processingMsg, setProcessingMsg] = useState('');
 
-  // ---- 2B. AI Studio Prompt Modes (2 Exact Gemini Prompts + Auto-Run on Upload) ----
+  // ---- 2B. AI Studio Clear Photo Mode (Optional Gemini AI + Instant Local Studio Mode) ----
   const [geminiApiKey, setGeminiApiKey] = useState(() => localStorage.getItem('govfill_pm_gemini_key') || '');
   const [serverHasGeminiKey, setServerHasGeminiKey] = useState(false);
-  const [autoAiMode, setAutoAiMode] = useState(() => localStorage.getItem('govfill_pm_auto_mode') || 'formal-shirt'); // 'formal-shirt' | 'clear-photo' | 'local'
+  const [autoAiMode, setAutoAiMode] = useState(() => {
+    const saved = localStorage.getItem('govfill_pm_auto_mode');
+    return saved === 'clear-photo' ? 'clear-photo' : 'local';
+  });
   const [showAiKeyInput, setShowAiKeyInput] = useState(false);
-  const [aiGeneratingMode, setAiGeneratingMode] = useState(''); // '' | 'formal-shirt' | 'clear-photo'
-  const [aiAppliedMode, setAiAppliedMode] = useState(''); // '' | 'formal-shirt' | 'clear-photo'
+  const [aiGeneratingMode, setAiGeneratingMode] = useState('');
+  const [aiAppliedMode, setAiAppliedMode] = useState('');
   const [aiErrorMsg, setAiErrorMsg] = useState('');
 
   useEffect(() => {
@@ -75,7 +75,7 @@ export default function PhotoMakerView({ showToast }) {
   const hasAnyGeminiKey = Boolean(serverHasGeminiKey || geminiApiKey.trim());
 
   // ---- 3. Studio Processing Controls ----
-  const [activeToolTab, setActiveToolTab] = useState('bg'); // 'bg' | 'shirt' | 'enhance' | 'crop'
+  const [activeToolTab, setActiveToolTab] = useState('bg'); // 'bg' | 'enhance' | 'crop'
   const [removeBg, setRemoveBg] = useState(true);
   const [bgColor, setBgColor] = useState('#1005F9');
   const [studioGradient, setStudioGradient] = useState(false);
@@ -83,11 +83,6 @@ export default function PhotoMakerView({ showToast }) {
   const [maskThreshold, setMaskThreshold] = useState(0.52);
   const [edgeFeather, setEdgeFeather] = useState(1);
   const [enhance, setEnhance] = useState({ ...AUTO_STUDIO_ENHANCE });
-
-  // Auto Standard Studio Formal Shirt (seamless photorealistic collar & shoulder fit!)
-  const [outfitId, setOutfitId] = useState('shirt_lightblue');
-  const [outfitImg, setOutfitImg] = useState(null);
-  const [outfitAdjust, setOutfitAdjust] = useState({ offsetX: 0, offsetY: 0, scale: 1.0 });
 
   // Brush refinement mode
   const [brushMode, setBrushMode] = useState('pan'); // 'pan' | 'erase' | 'restore'
@@ -193,27 +188,21 @@ export default function PhotoMakerView({ showToast }) {
           setRawOriginalCanvas(canvas);
           setAiAppliedMode('');
           setAiErrorMsg('');
-          setOutfitAdjust({ offsetX: 0, offsetY: 0, scale: 1.0 });
 
-          // Auto-run Gemini AI with the exact selected prompt on every uploaded photo when key is configured!
-          if (!skipAutoAi && hasAnyGeminiKey && (autoAiMode === 'formal-shirt' || autoAiMode === 'clear-photo')) {
-            setProcessingMsg(
-              autoAiMode === 'formal-shirt'
-                ? 'Gemini AI: Generating Formal Shirt (No Tie) Passport Photo...'
-                : 'Gemini AI: Generating Clear Studio Passport Photo...'
-            );
-            setAiGeneratingMode(autoAiMode);
+          // Auto-run Gemini AI Clear Studio Photo on upload when key is configured & auto mode is enabled
+          if (!skipAutoAi && hasAnyGeminiKey && autoAiMode === 'clear-photo') {
+            setProcessingMsg('Gemini AI: Generating Clear Studio Passport Photo...');
+            setAiGeneratingMode('clear-photo');
             try {
               const inputDataUrl = canvas.toDataURL('image/jpeg', 0.92);
               const aiRes = await API.generateAiStudioPhoto({
                 dataUrl: inputDataUrl,
-                mode: autoAiMode,
+                mode: 'clear-photo',
                 geminiApiKey: geminiApiKey.trim()
               });
               if (aiRes?.success && aiRes.dataUrl) {
                 canvas = await loadPhotoToCanvas(aiRes.dataUrl, 1400);
-                setAiAppliedMode(autoAiMode);
-                setOutfitId('none');
+                setAiAppliedMode('clear-photo');
                 ranGeminiAuto = true;
               }
             } catch (aiErr) {
@@ -222,8 +211,6 @@ export default function PhotoMakerView({ showToast }) {
               setAiGeneratingMode('');
             }
           }
-        } else {
-          setOutfitId('none');
         }
 
         setSourceCanvas(canvas);
@@ -288,10 +275,7 @@ export default function PhotoMakerView({ showToast }) {
       setRemoveBg(true);
       setAutoStudioRelight(true);
       setEnhance({ ...AUTO_STUDIO_ENHANCE });
-      setOutfitId((prev) => (mode === 'formal-shirt' ? (prev && prev !== 'none' ? prev : 'shirt_lightblue') : 'none'));
-      if (mode === 'formal-shirt') setActiveToolTab('shirt');
-      setOutfitAdjust({ offsetX: 0, offsetY: 0, scale: 1.0 });
-      setAiAppliedMode(mode);
+      setAiAppliedMode('clear-photo');
       if (sourceCanvas && maskFloat) {
         const autoCrop = computeAutoPassportCrop(maskFloat, sourceCanvas.width, sourceCanvas.height, sizeConfig);
         setZoom(autoCrop.zoom);
@@ -299,11 +283,7 @@ export default function PhotoMakerView({ showToast }) {
         setPanY(autoCrop.panY);
         setRotationDeg(0);
       }
-      showToast(
-        mode === 'formal-shirt'
-          ? '👔 Formal Shirt (No Tie) + Pure White Passport applied (100% Local — No API Key needed)!'
-          : '✨ Clear Photo + Pure White Passport applied (100% Local — No API Key needed)!'
-      );
+      showToast('✨ Clear Photo + Pure White Passport applied (100% Local — No API Key needed)!');
     };
 
     if (!hasAnyGeminiKey) {
@@ -311,32 +291,28 @@ export default function PhotoMakerView({ showToast }) {
       return;
     }
 
-    setAiGeneratingMode(mode);
+    setAiGeneratingMode('clear-photo');
     try {
       const inputDataUrl = baseCanvas.toDataURL('image/jpeg', 0.92);
       const res = await API.generateAiStudioPhoto({
         dataUrl: inputDataUrl,
-        mode,
+        mode: 'clear-photo',
         geminiApiKey: geminiApiKey.trim()
       });
       if (res?.success && res.dataUrl) {
-        setAiAppliedMode(mode);
+        setAiAppliedMode('clear-photo');
         await ingestPhotoSource(
           res.dataUrl,
-          mode === 'formal-shirt' ? 'AI Formal Shirt Studio Photo' : 'AI Clear Studio Photo',
+          'AI Clear Studio Photo',
           { keepAsRawOriginal: false, targetBgColor: '#FFFFFF', keepLightingNeutral: true }
         );
-        showToast(
-          mode === 'formal-shirt'
-            ? '👔 Gemini AI: Formal Shirt (No Tie) + Pure White Passport generated!'
-            : '✨ Gemini AI: Clear Pure White Passport generated!'
-        );
+        showToast('✨ Gemini AI: Clear Pure White Passport generated!');
       }
     } catch (err) {
       const msg = err.message || 'AI generation failed.';
       applyLocalMode();
       if (!/API Key|NO_GEMINI_KEY/i.test(msg)) {
-        setAiErrorMsg(`Gemini AI unavailable (${msg}) — applied instant 100% local Formal Shirt studio mode!`);
+        setAiErrorMsg(`Gemini AI unavailable (${msg}) — applied instant 100% local Studio Clarity mode!`);
       }
     } finally {
       setAiGeneratingMode('');
@@ -421,34 +397,14 @@ export default function PhotoMakerView({ showToast }) {
     ingestPhotoSource(dataUrl, 'Webcam Photo');
   };
 
-  // Load selected photorealistic studio shirt/blazer PNG
-  useEffect(() => {
-    let alive = true;
-    if (!outfitId || outfitId === 'none') {
-      setOutfitImg(null);
-      return;
-    }
-    loadOutfitImage(outfitId)
-      .then((img) => {
-        if (alive && img) setOutfitImg({ id: outfitId, img });
-      })
-      .catch((err) => {
-        console.warn('Outfit image load error:', err);
-        if (alive) setOutfitImg(null);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [outfitId]);
-
-  // Re-render studio processed canvas when source, mask, bg, enhance, or formal shirt changes
+  // Re-render studio processed canvas when source, mask, bg, or enhance changes
   useEffect(() => {
     if (!sourceCanvas) {
       setProcessedCanvas(null);
       return;
     }
     const t = setTimeout(() => {
-      let out = renderStudioPhotoCanvas(sourceCanvas, maskFloat, {
+      const out = renderStudioPhotoCanvas(sourceCanvas, maskFloat, {
         removeBg,
         bgColor,
         studioGradient,
@@ -457,17 +413,10 @@ export default function PhotoMakerView({ showToast }) {
         edgeFeather,
         enhance
       });
-      if (outfitId && outfitId !== 'none' && outfitImg?.img && outfitImg.id === outfitId) {
-        try {
-          out = compositeStudioOutfit(out, maskFloat, outfitId, outfitImg.img, outfitAdjust, bgColor, studioGradient);
-        } catch (err) {
-          console.warn('Formal shirt composite error:', err);
-        }
-      }
       setProcessedCanvas(out);
     }, 35);
     return () => clearTimeout(t);
-  }, [sourceCanvas, maskFloat, maskVersion, removeBg, bgColor, studioGradient, autoStudioRelight, maskThreshold, edgeFeather, enhance, outfitId, outfitImg, outfitAdjust]);
+  }, [sourceCanvas, maskFloat, maskVersion, removeBg, bgColor, studioGradient, autoStudioRelight, maskThreshold, edgeFeather, enhance]);
 
   // Re-render cropped photo when processed canvas or crop parameters change
   useEffect(() => {
@@ -880,8 +829,8 @@ export default function PhotoMakerView({ showToast }) {
             </strong>
             <span className="pm-ai-prompt-sub">
               {hasAnyGeminiKey
-                ? '✅ Gemini AI Connected — uploading any mobile or PC photo will automatically generate a studio passport photo using your selected prompt!'
-                : 'Paste your Google AI Studio Gemini API Key once to auto-generate exact Gemini Formal Shirt & Clear Passport photos on upload.'}
+                ? '✅ Gemini AI Connected — uploading any mobile or PC photo can automatically clear and enhance it into a studio passport photo!'
+                : 'Optional: Paste a Google AI Studio Gemini API Key for AI Clear Passport enhancement (works 100% free locally without a key too).'}
             </span>
           </div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -896,9 +845,8 @@ export default function PhotoMakerView({ showToast }) {
                   localStorage.setItem('govfill_pm_auto_mode', e.target.value);
                 }}
               >
-                <option value="formal-shirt">Auto Prompt 1: Formal Shirt (No Tie)</option>
-                <option value="clear-photo">Auto Prompt 2: Clear Photo (Keep Outfit)</option>
-                <option value="local">Local Browser Cutout Only (No AI)</option>
+                <option value="local">Instant Local Studio Cutout (No AI Key)</option>
+                <option value="clear-photo">Auto Gemini AI: Clear Studio Passport</option>
               </select>
             </label>
             <button
@@ -1107,13 +1055,6 @@ export default function PhotoMakerView({ showToast }) {
               </button>
               <button
                 type="button"
-                className={`btn btn-sm ${activeToolTab === 'shirt' ? 'btn-primary' : 'btn-outline'}`}
-                onClick={() => setActiveToolTab('shirt')}
-              >
-                <i className="fa-solid fa-shirt"></i> Formal Shirt
-              </button>
-              <button
-                type="button"
                 className={`btn btn-sm ${activeToolTab === 'enhance' ? 'btn-primary' : 'btn-outline'}`}
                 onClick={() => setActiveToolTab('enhance')}
               >
@@ -1130,12 +1071,12 @@ export default function PhotoMakerView({ showToast }) {
           </div>
 
           <div className="panel-body">
-            {/* 2-Prompt AI Studio Passport Modes Bar */}
+            {/* One-Click Clear Studio Passport Bar */}
             <div className="pm-ai-prompt-bar">
               <div className="pm-ai-prompt-header">
                 <div>
-                  <strong><i className="fa-solid fa-wand-magic-sparkles" style={{ color: '#059669' }}></i> AI Studio Passport Generator (2 Prompt Modes)</strong>
-                  <span className="pm-ai-prompt-sub">Choose a prompt mode — generates a pure white straight-head passport photo, then switch to BD Studio Blue or White in 1 click!</span>
+                  <strong><i className="fa-solid fa-wand-magic-sparkles" style={{ color: '#059669' }}></i> Studio Passport Enhancer (Clear Photo + Pure White)</strong>
+                  <span className="pm-ai-prompt-sub">One-click clear studio lighting, pure white background &amp; straight passport framing — switch to BD Studio Blue or White anytime!</span>
                 </div>
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   {aiAppliedMode && (
@@ -1147,29 +1088,14 @@ export default function PhotoMakerView({ showToast }) {
                     type="button"
                     className="btn btn-sm btn-outline"
                     onClick={() => setShowAiKeyInput((v) => !v)}
-                    title="Configure Gemini API Key for AI Shirt & Studio Clarity"
+                    title="Optional Gemini API Key for AI Studio Clarity"
                   >
                     <i className="fa-solid fa-key"></i> {geminiApiKey ? 'AI Key Saved' : 'Set AI Key'}
                   </button>
                 </div>
               </div>
 
-              <div className="pm-ai-prompt-buttons">
-                <button
-                  type="button"
-                  className={`pm-ai-mode-btn ${aiAppliedMode === 'formal-shirt' ? 'active' : ''}`}
-                  disabled={Boolean(aiGeneratingMode)}
-                  onClick={() => handleRunAiStudioPrompt('formal-shirt')}
-                >
-                  <div className="pm-ai-mode-title">
-                    <i className={`fa-solid ${aiGeneratingMode === 'formal-shirt' ? 'fa-spinner fa-spin' : 'fa-shirt'}`}></i>
-                    <span>1. Formal Shirt (No Tie) + Pure White Passport</span>
-                  </div>
-                  <div className="pm-ai-mode-desc">
-                    &ldquo;Wear a shirt without a tie, pure white background, head slightly straight, passport size photo.&rdquo;
-                  </div>
-                </button>
-
+              <div className="pm-ai-prompt-buttons" style={{ gridTemplateColumns: '1fr' }}>
                 <button
                   type="button"
                   className={`pm-ai-mode-btn ${aiAppliedMode === 'clear-photo' ? 'active' : ''}`}
@@ -1177,8 +1103,8 @@ export default function PhotoMakerView({ showToast }) {
                   onClick={() => handleRunAiStudioPrompt('clear-photo')}
                 >
                   <div className="pm-ai-mode-title">
-                    <i className={`fa-solid ${aiGeneratingMode === 'clear-photo' ? 'fa-spinner fa-spin' : 'fa-sparkles fa-wand-magic-sparkles'}`}></i>
-                    <span>2. Clear Photo + Pure White Passport (Keep Outfit)</span>
+                    <i className={`fa-solid ${aiGeneratingMode === 'clear-photo' ? 'fa-spinner fa-spin' : 'fa-wand-magic-sparkles'}`}></i>
+                    <span>Clear Photo + Pure White Passport</span>
                   </div>
                   <div className="pm-ai-mode-desc">
                     &ldquo;Clear this photo, pure white background, head slightly straight, passport size photo.&rdquo;
@@ -1399,97 +1325,6 @@ export default function PhotoMakerView({ showToast }) {
                       </label>
                       <input type="range" min={0} max={5} step={1} value={edgeFeather} onChange={(e) => setEdgeFeather(Number(e.target.value))} disabled={!removeBg} />
                     </div>
-                  </div>
-                )}
-
-                {activeToolTab === 'shirt' && (
-                  <div className="pm-control-card">
-                    <label className="pm-field-label">Auto Standard Formal Shirt (Seamless Neck &amp; Shadow Fit)</label>
-                    <div className="pm-size-grid">
-                      {OUTFIT_PRESETS.map((o) => (
-                        <button
-                          key={o.id}
-                          type="button"
-                          className={`pm-size-card ${outfitId === o.id ? 'active' : ''}`}
-                          onClick={() => {
-                            setOutfitId(o.id);
-                            setOutfitAdjust({ offsetX: 0, offsetY: 0, scale: 1.0 });
-                          }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                            {o.src ? (
-                              <img src={o.src} alt={o.label} style={{ width: 34, height: 26, objectFit: 'contain', background: '#f1f5f9', borderRadius: 4, border: '1px solid #cbd5e1' }} />
-                            ) : (
-                              <span style={{ width: 34, height: 26, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', background: '#f1f5f9', borderRadius: 4, border: '1px solid #cbd5e1' }}>
-                                <i className="fa-solid fa-user"></i>
-                              </span>
-                            )}
-                            <div>
-                              <strong>{o.label}</strong>
-                              <span style={{ display: 'block' }}>{o.desc}</span>
-                            </div>
-                          </div>
-                        </button>
-                      ))}
-                    </div>
-
-                    {outfitId !== 'none' && (
-                      <>
-                        <div className="pm-slider-group" style={{ marginTop: 14 }}>
-                          <label>
-                            <span>Collar Up / Down Fine-Tune</span>
-                            <strong>{Math.round(outfitAdjust.offsetY * 100)}%</strong>
-                          </label>
-                          <input
-                            type="range"
-                            min={-0.12}
-                            max={0.12}
-                            step={0.005}
-                            value={outfitAdjust.offsetY}
-                            onChange={(e) => setOutfitAdjust((a) => ({ ...a, offsetY: Number(e.target.value) }))}
-                          />
-                        </div>
-
-                        <div className="pm-slider-group">
-                          <label>
-                            <span>Collar Left / Right Fine-Tune</span>
-                            <strong>{Math.round(outfitAdjust.offsetX * 100)}%</strong>
-                          </label>
-                          <input
-                            type="range"
-                            min={-0.10}
-                            max={0.10}
-                            step={0.005}
-                            value={outfitAdjust.offsetX}
-                            onChange={(e) => setOutfitAdjust((a) => ({ ...a, offsetX: Number(e.target.value) }))}
-                          />
-                        </div>
-
-                        <div className="pm-slider-group">
-                          <label>
-                            <span>Shirt Width / Scale</span>
-                            <strong>{Math.round(outfitAdjust.scale * 100)}%</strong>
-                          </label>
-                          <input
-                            type="range"
-                            min={0.78}
-                            max={1.35}
-                            step={0.02}
-                            value={outfitAdjust.scale}
-                            onChange={(e) => setOutfitAdjust((a) => ({ ...a, scale: Number(e.target.value) }))}
-                          />
-                        </div>
-
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-outline"
-                          style={{ marginTop: 10 }}
-                          onClick={() => setOutfitAdjust({ offsetX: 0, offsetY: 0, scale: 1.0 })}
-                        >
-                          <i className="fa-solid fa-rotate-left"></i> Reset Auto Neck Fit
-                        </button>
-                      </>
-                    )}
                   </div>
                 )}
 
