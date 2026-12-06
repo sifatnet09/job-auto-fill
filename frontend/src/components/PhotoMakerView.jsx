@@ -268,15 +268,42 @@ export default function PhotoMakerView({ showToast }) {
     [showToast, sizeConfig, hasAnyGeminiKey, autoAiMode, geminiApiKey]
   );
 
-  // Run one of the 2 exact AI Studio Prompts:
-  // 1) 'formal-shirt': Wear a shirt without a tie, pure white bg, head straight, passport size
-  // 2) 'clear-photo': Clear this photo, pure white bg, head straight, passport size
+  // Run one of the 2 Studio Modes:
+  // - If Gemini API Key is connected (server or browser): calls Gemini Image AI with the exact prompt!
+  // - If NO Gemini API Key: runs 100% locally in the browser with ZERO API key needed (HD ISNet cutout + Auto Studio Relight + Photorealistic Formal Shirt + Pure White + Auto Passport Framing)!
   const handleRunAiStudioPrompt = async (mode) => {
     const baseCanvas = rawOriginalCanvas || sourceCanvas;
     if (!baseCanvas || aiGeneratingMode) return;
     setAiErrorMsg('');
 
-    // If user hasn't entered a Gemini API key and picked 'clear-photo', we can still apply instant local clear+white fallback if server also has no key
+    const applyLocalMode = () => {
+      setBgColor('#FFFFFF');
+      setStudioGradient(false);
+      setRemoveBg(true);
+      setAutoStudioRelight(true);
+      setEnhance({ ...AUTO_STUDIO_ENHANCE });
+      setOutfitId(mode === 'formal-shirt' ? 'shirt_lightblue' : 'none');
+      setOutfitAdjust({ offsetX: 0, offsetY: 0, scale: 1.0 });
+      setAiAppliedMode(mode);
+      if (sourceCanvas && maskFloat) {
+        const autoCrop = computeAutoPassportCrop(maskFloat, sourceCanvas.width, sourceCanvas.height, sizeConfig);
+        setZoom(autoCrop.zoom);
+        setPanX(autoCrop.panX);
+        setPanY(autoCrop.panY);
+        setRotationDeg(0);
+      }
+      showToast(
+        mode === 'formal-shirt'
+          ? '👔 Formal Shirt (No Tie) + Pure White Passport applied (100% Local — No API Key needed)!'
+          : '✨ Clear Photo + Pure White Passport applied (100% Local — No API Key needed)!'
+      );
+    };
+
+    if (!hasAnyGeminiKey) {
+      applyLocalMode();
+      return;
+    }
+
     setAiGeneratingMode(mode);
     try {
       const inputDataUrl = baseCanvas.toDataURL('image/jpeg', 0.92);
@@ -294,30 +321,14 @@ export default function PhotoMakerView({ showToast }) {
         );
         showToast(
           mode === 'formal-shirt'
-            ? '👔 Formal Shirt (No Tie) + Pure White Studio Passport Photo generated!'
-            : '✨ Clear Pure White Studio Passport Photo generated!'
+            ? '👔 Gemini AI: Formal Shirt (No Tie) + Pure White Passport generated!'
+            : '✨ Gemini AI: Clear Pure White Passport generated!'
         );
       }
     } catch (err) {
       const msg = err.message || 'AI generation failed.';
       if (/API Key|NO_GEMINI_KEY/i.test(msg)) {
-        setShowAiKeyInput(true);
-        if (mode === 'clear-photo') {
-          // Instant local browser fallback for Clear Photo + Pure White
-          setBgColor('#FFFFFF');
-          setRemoveBg(true);
-          setAutoStudioRelight(true);
-          setEnhance({ ...AUTO_STUDIO_ENHANCE });
-          if (sourceCanvas && maskFloat) {
-            const autoCrop = computeAutoPassportCrop(maskFloat, sourceCanvas.width, sourceCanvas.height, sizeConfig);
-            setZoom(autoCrop.zoom);
-            setPanX(autoCrop.panX);
-            setPanY(autoCrop.panY);
-          }
-          setAiErrorMsg('Applied local Clear + Pure White Studio mode. For full AI reconstruction & Formal Shirt swap, paste a Gemini API Key below.');
-        } else {
-          setAiErrorMsg('To generate Formal Shirt (No Tie) via AI, enter your Google AI Studio Gemini API Key below once.');
-        }
+        applyLocalMode();
       } else {
         setAiErrorMsg(msg);
       }
@@ -782,7 +793,7 @@ export default function PhotoMakerView({ showToast }) {
           </div>
         </div>
 
-        {(showAiKeyInput || !hasAnyGeminiKey) && !serverHasGeminiKey && (
+        {showAiKeyInput && !serverHasGeminiKey && (
           <div className="pm-ai-key-box">
             <input
               type="password"
