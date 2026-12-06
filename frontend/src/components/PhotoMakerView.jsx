@@ -83,20 +83,28 @@ export default function PhotoMakerView({ showToast }) {
   const [edgeFeather, setEdgeFeather] = useState(1);
   const [enhance, setEnhance] = useState({ brightness: 0, contrast: 0, saturation: 0, warmth: 0, skinSmooth: 0, sharpness: 0 });
 
-  // Brush refinement mode
-  const [brushMode, setBrushMode] = useState('view'); // 'view' | 'erase' | 'restore'
+  // Brush & Fast GPU Photo Crop mode
+  const [brushMode, setBrushMode] = useState('crop'); // 'crop' | 'erase' | 'restore'
+  const [showCropTools, setShowCropTools] = useState(false);
   const [brushSize, setBrushSize] = useState(26);
 
-  // ---- 4. Output Photo Physical Size (Locked to 1.5 × 1.9 in by default, no manual crop!) ----
+  // ---- 4. Fast GPU Photo Crop & Output Size (Default 1.5 × 1.9 in, zero auto-crop on upload!) ----
   const [sizePresetId, setSizePresetId] = useState('bd_passport');
   const [customWidthMm] = useState(38.1);
   const [customHeightMm] = useState(48.26);
+  const [zoom, setZoom] = useState(1.0);
+  const [panX, setPanX] = useState(0);
+  const [panY, setPanY] = useState(0);
+  const [rotationDeg, setRotationDeg] = useState(0);
+  const [flipX, setFlipX] = useState(false);
 
   const cropStageRef = useRef(null);
   const dragStateRef = useRef(null);
 
-  // Rendered outputs
+  // Rendered outputs (processedPreviewUrl updates ONLY on bg/brightness change -> 60 FPS GPU crop!)
   const [processedCanvas, setProcessedCanvas] = useState(null);
+  const [processedPreviewUrl, setProcessedPreviewUrl] = useState('');
+  const [processedDims, setProcessedDims] = useState({ w: 1, h: 1 });
   const [croppedPreviewUrl, setCroppedPreviewUrl] = useState('');
   const croppedCanvasRef = useRef(null);
 
@@ -207,7 +215,12 @@ export default function PhotoMakerView({ showToast }) {
         }
 
         setSourceCanvas(canvas);
-        setBrushMode('view');
+        setZoom(1.0);
+        setPanX(0);
+        setPanY(0);
+        setRotationDeg(0);
+        setFlipX(false);
+        setBrushMode('crop');
         // Do NOT auto-remove background on upload — only remove BG when the user clicks "BG Remove"!
         setMaskFloat(null);
         setOriginalMaskFloat(null);
@@ -239,7 +252,7 @@ export default function PhotoMakerView({ showToast }) {
 
     if (removeBg) {
       setRemoveBg(false);
-      setBrushMode('view');
+      setBrushMode('crop');
       showToast('Original background restored.');
       return;
     }
@@ -424,10 +437,24 @@ export default function PhotoMakerView({ showToast }) {
     ingestPhotoSource(dataUrl, 'Webcam Photo');
   };
 
+  // One-click Auto Brightness ON / OFF toggle
+  const handleToggleAutoBrightness = () => {
+    if (autoStudioRelight) {
+      setAutoStudioRelight(false);
+      setEnhance({ brightness: 0, contrast: 0, saturation: 0, warmth: 0, skinSmooth: 0, sharpness: 0 });
+      showToast('Auto Brightness: OFF (Original Lighting)');
+    } else {
+      setAutoStudioRelight(true);
+      setEnhance({ ...AUTO_STUDIO_ENHANCE });
+      showToast('☀️ Auto Brightness: ON (Studio Relight Applied)');
+    }
+  };
+
   // Re-render studio processed canvas when source, mask, bg, or enhance changes
   useEffect(() => {
     if (!sourceCanvas) {
       setProcessedCanvas(null);
+      setProcessedPreviewUrl('');
       return;
     }
     const t = setTimeout(() => {
@@ -441,26 +468,44 @@ export default function PhotoMakerView({ showToast }) {
         enhance
       });
       setProcessedCanvas(out);
-    }, 35);
+      setProcessedDims({ w: out.width || 1, h: out.height || 1 });
+      setProcessedPreviewUrl(out.toDataURL(bgColor === 'transparent' ? 'image/png' : 'image/jpeg', 0.90));
+    }, 30);
     return () => clearTimeout(t);
   }, [sourceCanvas, maskFloat, maskVersion, removeBg, bgColor, studioGradient, autoStudioRelight, maskThreshold, edgeFeather, enhance]);
 
-  // Render exact-size studio photo directly without cropping or zooming
+  // Helper to immediately render exact 300 DPI cropped canvas on demand (for Single Photo / Add to A4 Sheet)
+  const ensureFreshCroppedCanvas = useCallback(() => {
+    if (!processedCanvas) return null;
+    const sized = renderCroppedPhotoCanvas(
+      processedCanvas,
+      { zoom, panX, panY, rotationDeg, flipX },
+      sizeConfig,
+      bgColor
+    );
+    croppedCanvasRef.current = sized;
+    return sized;
+  }, [processedCanvas, zoom, panX, panY, rotationDeg, flipX, sizeConfig, bgColor]);
+
+  // Debounced 300 DPI cropped canvas & print-sheet sync (keeps interactive crop dragging/zooming at 60 FPS!)
   useEffect(() => {
     if (!processedCanvas) {
       croppedCanvasRef.current = null;
       setCroppedPreviewUrl('');
       return;
     }
-    const sized = renderCroppedPhotoCanvas(
-      processedCanvas,
-      { zoom: 1.0, panX: 0, panY: 0, rotationDeg: 0, flipX: false },
-      sizeConfig,
-      bgColor
-    );
-    croppedCanvasRef.current = sized;
-    setCroppedPreviewUrl(sized.toDataURL(bgColor === 'transparent' ? 'image/png' : 'image/jpeg', 0.95));
-  }, [processedCanvas, sizeConfig, bgColor]);
+    const t = setTimeout(() => {
+      const sized = renderCroppedPhotoCanvas(
+        processedCanvas,
+        { zoom, panX, panY, rotationDeg, flipX },
+        sizeConfig,
+        bgColor
+      );
+      croppedCanvasRef.current = sized;
+      setCroppedPreviewUrl(sized.toDataURL(bgColor === 'transparent' ? 'image/png' : 'image/jpeg', 0.93));
+    }, 150);
+    return () => clearTimeout(t);
+  }, [processedCanvas, zoom, panX, panY, rotationDeg, flipX, sizeConfig, bgColor]);
 
   // Keep copyCount clamped within sheet capacity when paper/photo size changes
   useEffect(() => {
@@ -540,11 +585,12 @@ export default function PhotoMakerView({ showToast }) {
   };
 
   const handleAddCurrentPhotoToSheet = (presetCopies = null, presetRotateDeg = null) => {
-    if (!croppedCanvasRef.current) {
+    const fresh = ensureFreshCroppedCanvas() || croppedCanvasRef.current;
+    if (!fresh) {
       showToast('Upload or scan a photo first before adding to the A4 sheet!', 'error');
       return;
     }
-    const snap = cloneCanvasSnapshot(croppedCanvasRef.current);
+    const snap = cloneCanvasSnapshot(fresh);
     const thumbUrl = snap.toDataURL('image/jpeg', 0.78);
     const copies = presetCopies != null ? presetCopies : copyCount;
     const rotateDeg = presetRotateDeg != null ? presetRotateDeg : sheetPhotoRotate;
@@ -624,15 +670,25 @@ export default function PhotoMakerView({ showToast }) {
 
     const { widthPx, heightPx } = sizeConfig;
     const baseScale = Math.max(widthPx / sourceCanvas.width, heightPx / sourceCanvas.height);
-    const drawW = sourceCanvas.width * baseScale;
-    const drawH = sourceCanvas.height * baseScale;
+    const drawW = sourceCanvas.width * baseScale * zoom;
+    const drawH = sourceCanvas.height * baseScale * zoom;
 
-    const dx = (vx - 0.5) * widthPx;
-    const dy = (vy - 0.5) * heightPx;
+    let dx = (vx - 0.5 - panX) * widthPx;
+    let dy = (vy - 0.5 - panY) * heightPx;
+    if (rotationDeg) {
+      const rad = (-rotationDeg * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const rx = dx * cos - dy * sin;
+      const ry = dx * sin + dy * cos;
+      dx = rx;
+      dy = ry;
+    }
+    if (flipX) dx = -dx;
 
     const sx = Math.round(((dx + drawW / 2) / drawW) * sourceCanvas.width);
     const sy = Math.round(((dy + drawH / 2) / drawH) * sourceCanvas.height);
-    const radiusSrc = Math.max(4, Math.round((brushSize / rect.width) * (widthPx / baseScale)));
+    const radiusSrc = Math.max(4, Math.round((brushSize / rect.width) * (widthPx / (baseScale * zoom))));
     const val = brushMode === 'erase' ? 0.0 : 1.0;
 
     const W = sourceCanvas.width;
@@ -655,12 +711,21 @@ export default function PhotoMakerView({ showToast }) {
     setMaskVersion((v) => v + 1);
   };
 
+  // Butter-smooth 60 FPS GPU pan/zoom handlers (updates CSS transform only; canvas syncs after drag!)
   const handleStagePointerDown = (e) => {
     if (!sourceCanvas) return;
+    e.currentTarget.setPointerCapture?.(e.pointerId);
     if (brushMode === 'erase' || brushMode === 'restore') {
-      e.currentTarget.setPointerCapture?.(e.pointerId);
       dragStateRef.current = { mode: 'brush' };
       applyBrushAtPointer(e.clientX, e.clientY);
+    } else if (showCropTools || brushMode === 'crop') {
+      dragStateRef.current = {
+        mode: 'pan',
+        startX: e.clientX,
+        startY: e.clientY,
+        initPanX: panX,
+        initPanY: panY
+      };
     }
   };
 
@@ -668,12 +733,45 @@ export default function PhotoMakerView({ showToast }) {
     if (!dragStateRef.current || !cropStageRef.current) return;
     if (dragStateRef.current.mode === 'brush') {
       applyBrushAtPointer(e.clientX, e.clientY);
+      return;
     }
+    const rect = cropStageRef.current.getBoundingClientRect();
+    const dx = (e.clientX - dragStateRef.current.startX) / rect.width;
+    const dy = (e.clientY - dragStateRef.current.startY) / rect.height;
+    setPanX(Math.max(-1, Math.min(1, dragStateRef.current.initPanX + dx)));
+    setPanY(Math.max(-1, Math.min(1, dragStateRef.current.initPanY + dy)));
   };
 
   const handleStagePointerUp = () => {
     dragStateRef.current = null;
   };
+
+  const handleStageWheel = (e) => {
+    if (!sourceCanvas || !showCropTools) return;
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.06 : -0.06;
+    setZoom((z) => Number(Math.max(0.5, Math.min(3.0, z + delta)).toFixed(2)));
+  };
+
+  // Exact GPU-accelerated CSS style matching renderCroppedPhotoCanvas pixel-for-pixel at 60 FPS
+  const liveCropImgStyle = useMemo(() => {
+    const srcAspect = processedDims.w / Math.max(1, processedDims.h);
+    const boxAspect = sizeConfig.widthMm / Math.max(1, sizeConfig.heightMm);
+    const sizeStyle =
+      srcAspect >= boxAspect
+        ? { height: '100%', width: 'auto', maxWidth: 'none', maxHeight: 'none' }
+        : { width: '100%', height: 'auto', maxWidth: 'none', maxHeight: 'none' };
+    return {
+      position: 'absolute',
+      left: `calc(50% + ${(panX * 100).toFixed(3)}%)`,
+      top: `calc(50% + ${(panY * 100).toFixed(3)}%)`,
+      transform: `translate(-50%, -50%) rotate(${rotationDeg}deg) scale(${flipX ? -zoom : zoom}, ${zoom})`,
+      transformOrigin: 'center center',
+      pointerEvents: 'none',
+      willChange: 'transform, left, top',
+      ...sizeStyle
+    };
+  }, [processedDims, sizeConfig.widthMm, sizeConfig.heightMm, panX, panY, rotationDeg, flipX, zoom]);
 
   // ---- Downloads & Printing ----
   const downloadBlob = (blob, filename) => {
@@ -688,9 +786,10 @@ export default function PhotoMakerView({ showToast }) {
   };
 
   const handleDownloadSinglePhoto = () => {
-    if (!croppedCanvasRef.current) return;
+    const fresh = ensureFreshCroppedCanvas() || croppedCanvasRef.current;
+    if (!fresh) return;
     const isPng = bgColor === 'transparent';
-    croppedCanvasRef.current.toBlob(
+    fresh.toBlob(
       (blob) => {
         if (blob) {
           downloadBlob(blob, `Photo_${sizePresetId}_${sizeConfig.widthPx}x${sizeConfig.heightPx}.${isPng ? 'png' : 'jpg'}`);
@@ -1148,15 +1247,28 @@ export default function PhotoMakerView({ showToast }) {
                   </button>
                   <button
                     type="button"
-                    className={`btn btn-sm ${brushMode === 'view' ? 'btn-primary' : 'btn-outline'}`}
-                    onClick={() => setBrushMode('view')}
+                    className={`btn btn-sm ${autoStudioRelight ? 'btn-primary' : 'btn-outline'}`}
+                    style={autoStudioRelight ? { background: '#d97706', borderColor: '#d97706' } : { borderColor: '#d97706', color: '#b45309', fontWeight: 700 }}
+                    onClick={handleToggleAutoBrightness}
+                    title="Turn Auto Studio Brightness ON or OFF"
                   >
-                    <i className="fa-solid fa-eye"></i> Preview
+                    <i className="fa-solid fa-sun"></i> Auto Brightness: {autoStudioRelight ? 'ON' : 'OFF'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${showCropTools ? 'btn-primary' : 'btn-outline'}`}
+                    onClick={() => {
+                      setShowCropTools((v) => !v);
+                      setBrushMode('crop');
+                    }}
+                    title="Fast GPU Photo Crop (Drag to move, Scroll/Slide to zoom)"
+                  >
+                    <i className="fa-solid fa-crop-simple"></i> Photo Crop {showCropTools ? 'ON' : ''}
                   </button>
                   <button
                     type="button"
                     className={`btn btn-sm ${brushMode === 'erase' ? 'btn-primary' : 'btn-outline'}`}
-                    onClick={() => setBrushMode('erase')}
+                    onClick={() => setBrushMode((m) => (m === 'erase' ? 'crop' : 'erase'))}
                     disabled={!removeBg || !maskFloat}
                     title="Brush over stray background spots to erase them"
                   >
@@ -1165,11 +1277,11 @@ export default function PhotoMakerView({ showToast }) {
                   <button
                     type="button"
                     className={`btn btn-sm ${brushMode === 'restore' ? 'btn-primary' : 'btn-outline'}`}
-                    onClick={() => setBrushMode('restore')}
+                    onClick={() => setBrushMode((m) => (m === 'restore' ? 'crop' : 'restore'))}
                     disabled={!removeBg || !maskFloat}
                     title="Brush over missing edges to restore subject"
                   >
-                    <i className="fa-solid fa-paintbrush"></i> Restore Subject
+                    <i className="fa-solid fa-paintbrush"></i> Restore
                   </button>
                   <button
                     type="button"
@@ -1204,18 +1316,66 @@ export default function PhotoMakerView({ showToast }) {
                 <div className="pm-crop-stage-wrap">
                   <div
                     ref={cropStageRef}
-                    className={`pm-crop-viewport ${brushMode === 'view' ? '' : 'cursor-crosshair'}`}
-                    style={{ aspectRatio: `${sizeConfig.widthMm} / ${sizeConfig.heightMm}` }}
+                    className={`pm-crop-viewport ${brushMode === 'erase' || brushMode === 'restore' ? 'cursor-crosshair' : showCropTools ? 'cursor-grab' : ''}`}
+                    style={{
+                      aspectRatio: `${sizeConfig.widthMm} / ${sizeConfig.heightMm}`,
+                      backgroundColor: removeBg && bgColor !== 'transparent' ? bgColor : '#ffffff'
+                    }}
                     onPointerDown={handleStagePointerDown}
                     onPointerMove={handleStagePointerMove}
                     onPointerUp={handleStagePointerUp}
                     onPointerCancel={handleStagePointerUp}
+                    onWheel={handleStageWheel}
                   >
-                    {croppedPreviewUrl && (
-                      <img src={croppedPreviewUrl} alt="Studio Photo Preview" draggable={false} className="pm-crop-img" />
+                    {processedPreviewUrl && (
+                      <img src={processedPreviewUrl} alt="Studio Photo Preview" draggable={false} style={liveCropImgStyle} />
+                    )}
+
+                    {/* Clean 3x3 Rule-of-Thirds Crop Grid shown ONLY when Photo Crop is active */}
+                    {showCropTools && (
+                      <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="pm-face-guide-svg">
+                        <line x1="33.3" y1="0" x2="33.3" y2="100" stroke="rgba(255,255,255,0.65)" strokeWidth="0.6" />
+                        <line x1="66.6" y1="0" x2="66.6" y2="100" stroke="rgba(255,255,255,0.65)" strokeWidth="0.6" />
+                        <line x1="0" y1="33.3" x2="100" y2="33.3" stroke="rgba(255,255,255,0.65)" strokeWidth="0.6" />
+                        <line x1="0" y1="66.6" x2="100" y2="66.6" stroke="rgba(255,255,255,0.65)" strokeWidth="0.6" />
+                      </svg>
                     )}
                   </div>
                 </div>
+
+                {showCropTools && (
+                  <div className="pm-quick-crop-bar">
+                    <label className="pm-inline-slider">
+                      <span><i className="fa-solid fa-magnifying-glass-plus"></i> Zoom ({Math.round(zoom * 100)}%)</span>
+                      <input type="range" min={0.6} max={2.8} step={0.01} value={zoom} onChange={(e) => setZoom(Number(e.target.value))} />
+                    </label>
+                    <label className="pm-inline-slider" style={{ maxWidth: 165 }}>
+                      <span><i className="fa-solid fa-rotate"></i> Tilt ({rotationDeg}°)</span>
+                      <input
+                        type="range"
+                        min={-15}
+                        max={15}
+                        step={0.5}
+                        value={rotationDeg > 180 ? rotationDeg - 360 : rotationDeg}
+                        onChange={(e) => setRotationDeg(Number(e.target.value))}
+                      />
+                    </label>
+                    <button type="button" className="btn btn-sm btn-outline" onClick={() => setFlipX((v) => !v)} title="Flip horizontally">
+                      <i className="fa-solid fa-left-right"></i> Flip
+                    </button>
+                    <button type="button" className="btn btn-sm btn-outline" onClick={() => setRotationDeg((r) => (r + 90) % 360)} title="Rotate 90°">
+                      <i className="fa-solid fa-rotate-right"></i> 90°
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline"
+                      onClick={() => { setZoom(1.0); setPanX(0); setPanY(0); setRotationDeg(0); setFlipX(false); }}
+                      title="Reset crop position & zoom"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Right: Tabbed Studio Controls */}
@@ -1304,26 +1464,21 @@ export default function PhotoMakerView({ showToast }) {
 
                 {activeToolTab === 'enhance' && (
                   <div className="pm-control-card">
-                    <div className="pm-control-row-between" style={{ marginBottom: 12 }}>
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, cursor: 'pointer' }}>
-                        <input type="checkbox" checked={autoStudioRelight} onChange={(e) => setAutoStudioRelight(e.target.checked)} />
-                        <span>Auto Studio Relight (Fix Dark / Backlit Face)</span>
-                      </label>
-                    </div>
-                    <div style={{ display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
+                    <div className="pm-control-row-between" style={{ marginBottom: 14 }}>
                       <button
                         type="button"
-                        className="btn btn-sm btn-primary"
-                        onClick={() => { setAutoStudioRelight(true); setEnhance({ ...AUTO_STUDIO_ENHANCE }); showToast('Auto Studio Beauty & Relight applied!'); }}
+                        className={`btn btn-sm ${autoStudioRelight ? 'btn-primary' : 'btn-outline'}`}
+                        style={autoStudioRelight ? { background: '#d97706', borderColor: '#d97706' } : { borderColor: '#d97706', color: '#b45309', fontWeight: 700 }}
+                        onClick={handleToggleAutoBrightness}
                       >
-                        <i className="fa-solid fa-wand-magic-sparkles"></i> Auto Studio Beauty
+                        <i className="fa-solid fa-sun"></i> Auto Brightness: {autoStudioRelight ? 'ON (Click to Turn OFF)' : 'OFF (Click to Turn ON)'}
                       </button>
                       <button
                         type="button"
                         className="btn btn-sm btn-outline"
                         onClick={() => { setAutoStudioRelight(false); setEnhance({ brightness: 0, contrast: 0, saturation: 0, warmth: 0, skinSmooth: 0, sharpness: 0 }); }}
                       >
-                        Original Lighting
+                        Reset All
                       </button>
                     </div>
 
