@@ -20,6 +20,7 @@ export const PHOTO_SIZE_PRESETS = [
 ];
 
 export const BG_COLOR_PRESETS = [
+  { id: 'bd_royal_blue', label: 'BD Studio Blue', color: '#1005F9' },
   { id: 'studio_blue', label: 'Passport Blue', color: '#2574C7' },
   { id: 'sky_blue', label: 'Sky Blue', color: '#7CC4FA' },
   { id: 'cyan_blue', label: 'Studio Cyan', color: '#38BDF8' },
@@ -39,22 +40,188 @@ export const PAPER_PRESETS = [
 ];
 
 export const DEFAULT_ENHANCE = {
-  brightness: 4,
-  contrast: 6,
-  saturation: 6,
-  warmth: 2,
-  skinSmooth: 22,
-  sharpness: 18
+  brightness: 6,
+  contrast: 10,
+  saturation: 8,
+  warmth: 4,
+  skinSmooth: 28,
+  sharpness: 24
 };
 
 export const AUTO_STUDIO_ENHANCE = {
   brightness: 10,
-  contrast: 12,
+  contrast: 14,
   saturation: 10,
-  warmth: 4,
-  skinSmooth: 42,
-  sharpness: 28
+  warmth: 6,
+  skinSmooth: 36,
+  sharpness: 32
 };
+
+/**
+ * Analyzes the segmented person silhouette to auto-compute exact Bangladeshi Studio Passport framing:
+ * - Centers the head horizontally (x = 50%)
+ * - Places top of hair at ~9% from top of frame (matching Photo 1 studio headroom)
+ * - Scales head + shoulders cleanly into the selected crop template
+ */
+export function computeAutoPassportCrop(maskFloat, srcW, srcH, sizeConfig) {
+  if (!maskFloat || !srcW || !srcH || !sizeConfig) {
+    return { zoom: 1.0, panX: 0, panY: 0 };
+  }
+
+  let topY = -1;
+  for (let y = 0; y < srcH; y += 2) {
+    const row = y * srcW;
+    let cnt = 0;
+    for (let x = 0; x < srcW; x += 2) {
+      if (maskFloat[row + x] >= 0.55) cnt++;
+    }
+    if (cnt >= Math.max(4, Math.floor(srcW * 0.025))) {
+      topY = y;
+      break;
+    }
+  }
+  if (topY < 0) return { zoom: 1.0, panX: 0, panY: 0 };
+
+  // Measure head width & horizontal centroid across the head band (topY + 6%..32% of image height)
+  const headScanEnd = Math.min(srcH - 1, topY + Math.floor(srcH * 0.34));
+  let sumX = 0;
+  let sumW = 0;
+  const rowWidths = [];
+  for (let y = topY + 4; y <= headScanEnd; y += 2) {
+    const row = y * srcW;
+    let minX = srcW;
+    let maxX = -1;
+    let rowCnt = 0;
+    for (let x = 0; x < srcW; x += 2) {
+      if (maskFloat[row + x] >= 0.55) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        sumX += x;
+        rowCnt++;
+      }
+    }
+    if (rowCnt > 4 && maxX > minX) {
+      sumW += rowCnt;
+      rowWidths.push(maxX - minX);
+    }
+  }
+  if (sumW === 0 || rowWidths.length < 4) return { zoom: 1.0, panX: 0, panY: 0 };
+
+  const headCenterX = sumX / sumW; // in source pixels [0..srcW]
+  // Use 75th percentile of upper head-band widths (ear-to-ear width, ignoring shoulders if neck starts early)
+  const upperWidths = rowWidths.slice(Math.floor(rowWidths.length * 0.25), Math.max(4, Math.floor(rowWidths.length * 0.78))).sort((a, b) => a - b);
+  const headWidthPx = upperWidths[Math.floor(upperWidths.length * 0.75)] || rowWidths[Math.floor(rowWidths.length * 0.5)];
+
+  const { widthPx, heightPx } = sizeConfig;
+  const baseScale = Math.max(widthPx / srcW, heightPx / srcH);
+
+  // Target: ear-to-ear head width spans ~54% of passport frame width (matches Photo 1!)
+  // Clamp zoom gently so we never cut off shoulders or over-zoom a close-up
+  const targetHeadFrac = (widthPx / heightPx) > 0.92 ? 0.48 : 0.54;
+  let zoom = (widthPx * targetHeadFrac) / Math.max(40, headWidthPx * baseScale);
+
+  // Also ensure bottom of source image still reaches bottom of crop frame when top of hair is placed at 9.2%
+  const targetTopFrac = 0.092;
+  const availBelowHeadSrc = Math.max(1, srcH - topY);
+  const minZoomForBottom = (heightPx * (1 - targetTopFrac)) / (availBelowHeadSrc * baseScale);
+  zoom = clamp(Math.max(zoom, minZoomForBottom), 1.0, 2.35);
+
+  const effScale = baseScale * zoom;
+  // In renderCroppedPhotoCanvas:
+  // screenX = widthPx/2 + panX*widthPx + (sx - srcW/2)*effScale
+  // Want screenX = widthPx/2 when sx = headCenterX => panX = -(headCenterX - srcW/2)*effScale / widthPx
+  const panX = clamp(-((headCenterX - srcW / 2) * effScale) / widthPx, -0.45, 0.45);
+
+  // Want screenY = targetTopFrac*heightPx when sy = topY
+  // targetTopFrac*heightPx = heightPx/2 + panY*heightPx + (topY - srcH/2)*effScale
+  let panY = (targetTopFrac - 0.5) - ((topY - srcH / 2) * effScale) / heightPx;
+
+  // Never leave an empty gap at the bottom edge of the frame (keep shoulders touching bottom!)
+  const maxBottomY = heightPx / 2 + panY * heightPx + (srcH / 2) * effScale;
+  if (maxBottomY < heightPx) {
+    panY += (heightPx - maxBottomY) / heightPx;
+  }
+  panY = clamp(panY, -0.45, 0.45);
+
+  return {
+    zoom: Number(zoom.toFixed(2)),
+    panX: Number(panX.toFixed(4)),
+    panY: Number(panY.toFixed(4))
+  };
+}
+
+/**
+ * Analyzes foreground portrait subject lighting to automatically fix backlit, hazy, dark mobile photos
+ * (like Photo 2 backlit by a bright window -> bright crisp DSLR studio look like Photo 1!)
+ */
+function analyzeSubjectLighting(srcData, maskFloat, W, H) {
+  const lums = [];
+  const skinRs = [], skinGs = [], skinBs = [];
+  const step = Math.max(2, Math.floor(Math.min(W, H) / 140));
+
+  for (let y = 0; y < H; y += step) {
+    const row = y * W;
+    for (let x = 0; x < W; x += step) {
+      const k = row + x;
+      if (maskFloat && maskFloat[k] < 0.82) continue;
+      const i = k * 4;
+      const r = srcData[i], g = srcData[i + 1], b = srcData[i + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      lums.push(lum);
+      // Sample upper-body face skin pixels
+      if (y < H * 0.72 && r > 55 && g > 38 && b > 32 && r > b + 6 && r < 235) {
+        skinRs.push(r);
+        skinGs.push(g);
+        skinBs.push(b);
+      }
+    }
+  }
+  if (lums.length < 40) {
+    return { blackFloor: 0, gamma: 1.0, shadowLift: 0, castG: 0, castB: 0, gainR: 1, gainG: 1, gainB: 1 };
+  }
+
+  lums.sort((a, b) => a - b);
+  const p05 = lums[Math.floor(lums.length * 0.05)] || 0;
+  const p50 = lums[Math.floor(lums.length * 0.50)] || 128;
+
+  let faceLum = p50;
+  let medSkinR = 150, medSkinG = 118, medSkinB = 100;
+  if (skinRs.length >= 25) {
+    skinRs.sort((a, b) => a - b);
+    skinGs.sort((a, b) => a - b);
+    skinBs.sort((a, b) => a - b);
+    const m = Math.floor(skinRs.length * 0.55);
+    medSkinR = skinRs[m];
+    medSkinG = skinGs[m];
+    medSkinB = skinBs[m];
+    faceLum = 0.299 * medSkinR + 0.587 * medSkinG + 0.114 * medSkinB;
+  }
+
+  // 1. Backlight lens haze removal: pull washed-out lifted black floor back toward crisp studio black
+  const blackFloor = p05 > 16 ? clamp((p05 - 12) * 0.72, 0, 34) : 0;
+  const adjFaceLum = Math.max(35, faceLum - blackFloor * 0.6);
+
+  // 2. Studio exposure & shadow-lift gamma (lifts backlit face ~100 -> crisp studio ~166 without clipping whites!)
+  let gamma = 1.0;
+  let shadowLift = 0;
+  if (adjFaceLum < 156) {
+    gamma = clamp(Math.log(164 / 255) / Math.log(adjFaceLum / 255), 0.54, 0.98);
+    shadowLift = clamp((156 - adjFaceLum) / 140, 0, 0.45);
+  }
+
+  // 3. Remove backlit pink/cool curtain color cast on skin (restore clean natural warm skin separation G > B)
+  let gainR = 1.0, gainG = 1.0, gainB = 1.0;
+  const gbDiff = medSkinG - medSkinB;
+  if (gbDiff < 12 && medSkinR > medSkinB + 10) {
+    // Pink/purple ambient curtain bounce lowers G relative to B — gently restore clean warm studio tone
+    const fix = clamp((14 - gbDiff) / 80, 0, 0.11);
+    gainR = 1.0 + fix * 0.35;
+    gainG = 1.0 + fix * 0.28;
+    gainB = 1.0 - fix * 0.55;
+  }
+
+  return { blackFloor, gamma, shadowLift, gainR, gainG, gainB };
+}
 
 function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
@@ -366,10 +533,11 @@ function smoothAlphaMask(src, W, H, radius) {
 export function renderStudioPhotoCanvas(sourceCanvas, maskFloat, options = {}) {
   const {
     removeBg = true,
-    bgColor = '#2574C7',
-    studioGradient = true,
-    maskThreshold = 0.48,
-    edgeFeather = 2,
+    bgColor = '#1005F9',
+    studioGradient = false,
+    autoStudioRelight = true,
+    maskThreshold = 0.52,
+    edgeFeather = 1,
     enhance = DEFAULT_ENHANCE
   } = options;
 
@@ -378,34 +546,53 @@ export function renderStudioPhotoCanvas(sourceCanvas, maskFloat, options = {}) {
   const srcCtx = sourceCanvas.getContext('2d', { willReadFrequently: true });
   const srcData = srcCtx.getImageData(0, 0, W, H).data;
 
-  // Build refined alpha buffer
+  // Build refined alpha buffer with slight halo-tightening + soft feathering
   let alphaBuf = null;
   if (removeBg && maskFloat && maskFloat.length === W * H) {
     const rawAlpha = new Float32Array(W * H);
-    const low = clamp(maskThreshold - 0.14, 0.05, 0.85);
-    const high = clamp(maskThreshold + 0.14, low + 0.08, 0.98);
+    const low = clamp(maskThreshold - 0.11, 0.08, 0.86);
+    const high = clamp(maskThreshold + 0.11, low + 0.06, 0.98);
     const span = high - low;
     for (let i = 0; i < W * H; i++) {
       const t = clamp((maskFloat[i] - low) / span, 0, 1);
-      // Smoothstep for natural anti-aliased edge
       rawAlpha[i] = t * t * (3 - 2 * t);
     }
     alphaBuf = edgeFeather > 0 ? smoothAlphaMask(rawAlpha, W, H, edgeFeather) : rawAlpha;
   }
 
-  // Step 1: Subject beauty & tone adjustments
-  const brightOffset = (Number(enhance.brightness) || 0) * 1.4;
+  // Step 1: Auto Studio Relighting (fixes backlit/hazy mobile photos automatically!) + user tone sliders
+  const relight = autoStudioRelight
+    ? analyzeSubjectLighting(srcData, maskFloat, W, H)
+    : { blackFloor: 0, gamma: 1.0, shadowLift: 0, gainR: 1, gainG: 1, gainB: 1 };
+
+  // Precompute 256-entry LUT for ultra-fast backlit dehaze + filmic studio exposure curve
+  const toneLut = new Float32Array(256);
+  const blackFloor = relight.blackFloor;
+  const denom = Math.max(120, 255 - blackFloor);
+  for (let v = 0; v < 256; v++) {
+    let n = clamp((v - blackFloor) / denom, 0, 1);
+    if (relight.gamma !== 1.0) {
+      n = Math.pow(n, relight.gamma);
+    }
+    if (relight.shadowLift > 0) {
+      // Lift dark shadows smoothly without touching bright whites
+      n = clamp(n + relight.shadowLift * 0.18 * (1 - n) * (1 - n) * Math.sqrt(n + 0.02), 0, 1);
+    }
+    toneLut[v] = n * 255;
+  }
+
+  const brightOffset = (Number(enhance.brightness) || 0) * 1.25;
   const contrastFactor = 1 + (Number(enhance.contrast) || 0) / 100;
   const satFactor = 1 + (Number(enhance.saturation) || 0) / 100;
-  const warmth = (Number(enhance.warmth) || 0) * 0.7;
+  const warmth = (Number(enhance.warmth) || 0) * 0.65;
   const smoothAmt = clamp((Number(enhance.skinSmooth) || 0) / 100, 0, 1);
   const sharpAmt = clamp((Number(enhance.sharpness) || 0) / 100, 0, 1);
 
   const subj = new Uint8ClampedArray(W * H * 3);
   for (let i = 0, p = 0; i < srcData.length; i += 4, p += 3) {
-    let r = srcData[i];
-    let g = srcData[i + 1];
-    let b = srcData[i + 2];
+    let r = toneLut[srcData[i]] * relight.gainR;
+    let g = toneLut[srcData[i + 1]] * relight.gainG;
+    let b = toneLut[srcData[i + 2]] * relight.gainB;
 
     // Contrast & Brightness
     r = (r - 128) * contrastFactor + 128 + brightOffset + warmth;
@@ -435,7 +622,6 @@ export function renderStudioPhotoCanvas(sourceCanvas, maskFloat, options = {}) {
       for (let x = radius; x < W - radius; x++) {
         const idx = (y * W + x) * 3;
         const cr = subj[idx], cg = subj[idx + 1], cb = subj[idx + 2];
-        // Focus smoothing mainly on skin-like tones (warm & medium-to-light)
         const isSkinLike = cr > 75 && cg > 45 && cb > 30 && cr > cb + 8 && cr > cg - 5 && (cr - cb) < 125;
         if (!isSkinLike) continue;
 
@@ -468,7 +654,7 @@ export function renderStudioPhotoCanvas(sourceCanvas, maskFloat, options = {}) {
   // Step 3: Gentle unsharp mask for crisp studio eyes & clothes
   if (sharpAmt > 0.02) {
     const sharpened = new Uint8ClampedArray(work);
-    const k = sharpAmt * 0.55;
+    const k = sharpAmt * 0.58;
     for (let y = 1; y < H - 1; y++) {
       for (let x = 1; x < W - 1; x++) {
         const p = (y * W + x) * 3;
@@ -487,7 +673,8 @@ export function renderStudioPhotoCanvas(sourceCanvas, maskFloat, options = {}) {
     work = sharpened;
   }
 
-  // Step 4: Composite subject over chosen background color (or transparent PNG)
+  // Step 4: Composite subject over chosen background with Foreground Edge Color Decontamination
+  // (eliminates pink/white window backlight fringe around hair, ears, and collar!)
   const outCanvas = document.createElement('canvas');
   outCanvas.width = W;
   outCanvas.height = H;
@@ -503,17 +690,50 @@ export function renderStudioPhotoCanvas(sourceCanvas, maskFloat, options = {}) {
       const p4 = k * 4;
       const a = alphaBuf ? alphaBuf[k] : 1.0;
 
+      let fr = work[p3];
+      let fg = work[p3 + 1];
+      let fb = work[p3 + 2];
+
+      // Edge decontamination on semi-transparent boundary pixels (0.04 < a < 0.94):
+      // Sample nearby solid interior foreground pixels so backlit curtain color doesn't form a halo!
+      if (alphaBuf && a > 0.04 && a < 0.94) {
+        let sr = 0, sg = 0, sb = 0, sw = 0;
+        const rad = 4;
+        for (let dy = -rad; dy <= rad; dy += 2) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= H) continue;
+          const nRow = ny * W;
+          for (let dx = -rad; dx <= rad; dx += 2) {
+            const nx = x + dx;
+            if (nx < 0 || nx >= W) continue;
+            const nk = nRow + nx;
+            const na = alphaBuf[nk];
+            if (na >= 0.94) {
+              const np3 = nk * 3;
+              sr += work[np3];
+              sg += work[np3 + 1];
+              sb += work[np3 + 2];
+              sw++;
+            }
+          }
+        }
+        if (sw > 0) {
+          const deconW = clamp((0.94 - a) / 0.65, 0, 0.85);
+          fr = fr * (1 - deconW) + (sr / sw) * deconW;
+          fg = fg * (1 - deconW) + (sg / sw) * deconW;
+          fb = fb * (1 - deconW) + (sb / sw) * deconW;
+        }
+      }
+
       if (!bgRgb) {
-        // Transparent PNG mode
-        out[p4] = work[p3];
-        out[p4 + 1] = work[p3 + 1];
-        out[p4 + 2] = work[p3 + 2];
+        out[p4] = Math.round(fr);
+        out[p4 + 1] = Math.round(fg);
+        out[p4 + 2] = Math.round(fb);
         out[p4 + 3] = Math.round(a * 255);
       } else {
         let br = bgRgb.r;
         let bg = bgRgb.g;
         let bb = bgRgb.b;
-        // Optional subtle studio vignette glow on colored backgrounds (never tint pure white)
         if (studioGradient && !(br > 245 && bg > 245 && bb > 245)) {
           const nx = (x / W - 0.5) * 1.4;
           const ny = (y / H - 0.38) * 1.4;
@@ -524,11 +744,10 @@ export function renderStudioPhotoCanvas(sourceCanvas, maskFloat, options = {}) {
           bb = clamp(bb * shade, 0, 255);
         }
 
-        // Slight edge decontamination when blending semi-transparent hair pixels
         const effA = a > 0.96 ? 1 : a < 0.04 ? 0 : a;
-        out[p4] = Math.round(work[p3] * effA + br * (1 - effA));
-        out[p4 + 1] = Math.round(work[p3 + 1] * effA + bg * (1 - effA));
-        out[p4 + 2] = Math.round(work[p3 + 2] * effA + bb * (1 - effA));
+        out[p4] = Math.round(fr * effA + br * (1 - effA));
+        out[p4 + 1] = Math.round(fg * effA + bg * (1 - effA));
+        out[p4 + 2] = Math.round(fb * effA + bb * (1 - effA));
         out[p4 + 3] = 255;
       }
     }
@@ -585,24 +804,30 @@ export function renderCroppedPhotoCanvas(processedCanvas, cropParams, sizeConfig
 }
 
 /**
- * Calculates how many copies fit on the chosen paper sheet
+ * Calculates how many copies fit on the chosen paper sheet (accounts for photo rotation on page!)
  */
-export function calculateSheetGrid(paperPresetId, photoWidthMm, photoHeightMm, marginMm = 8, gapMm = 4) {
+export function calculateSheetGrid(paperPresetId, photoWidthMm, photoHeightMm, marginMm = 8, gapMm = 4, photoRotateDeg = 0) {
   const paper = PAPER_PRESETS.find(p => p.id === paperPresetId) || PAPER_PRESETS[0];
+  const rot = ((Number(photoRotateDeg) || 0) % 360 + 360) % 360;
+  const swap = rot === 90 || rot === 270;
+  const effW = swap ? photoHeightMm : photoWidthMm;
+  const effH = swap ? photoWidthMm : photoHeightMm;
   const usableW = Math.max(10, paper.widthMm - marginMm * 2);
   const usableH = Math.max(10, paper.heightMm - marginMm * 2);
-  const cols = Math.max(1, Math.floor((usableW + gapMm) / (photoWidthMm + gapMm)));
-  const rows = Math.max(1, Math.floor((usableH + gapMm) / (photoHeightMm + gapMm)));
+  const cols = Math.max(1, Math.floor((usableW + gapMm) / (effW + gapMm)));
+  const rows = Math.max(1, Math.floor((usableH + gapMm) / (effH + gapMm)));
   return {
     paper,
     cols,
     rows,
+    effW,
+    effH,
     maxCopies: cols * rows
   };
 }
 
 /**
- * Renders a 300 DPI multi-copy print sheet (A4 or 4R) with alignment, borders, and scissors cut guides
+ * Renders a 300 DPI multi-copy print sheet (A4 or 4R) with alignment, photo rotation on page, borders, and scissors cut guides
  */
 export function buildPhotoPrintSheetCanvas(croppedCanvas, options = {}) {
   const {
@@ -614,14 +839,17 @@ export function buildPhotoPrintSheetCanvas(croppedCanvas, options = {}) {
     gapMm = 4,
     alignX = 'center',
     alignY = 'top',
+    photoRotateDeg = 0,
     showBorder = true,
     borderColor = '#1e293b',
     borderPx = 2,
     showCutGuides = true
   } = options;
 
-  const grid = calculateSheetGrid(paperPresetId, photoWidthMm, photoHeightMm, marginMm, gapMm);
-  const { paper, cols, rows, maxCopies } = grid;
+  const rot = ((Number(photoRotateDeg) || 0) % 360 + 360) % 360;
+  const swap = rot === 90 || rot === 270;
+  const grid = calculateSheetGrid(paperPresetId, photoWidthMm, photoHeightMm, marginMm, gapMm, rot);
+  const { paper, cols, rows, effW, effH, maxCopies } = grid;
   const sheetW = Math.round(paper.widthMm * PX_PER_MM);
   const sheetH = Math.round(paper.heightMm * PX_PER_MM);
 
@@ -637,8 +865,10 @@ export function buildPhotoPrintSheetCanvas(croppedCanvas, options = {}) {
   const usedCols = Math.min(cols, count);
   const usedRows = Math.ceil(count / cols);
 
-  const cardW = Math.round(photoWidthMm * PX_PER_MM);
-  const cardH = Math.round(photoHeightMm * PX_PER_MM);
+  const cardW = Math.round(effW * PX_PER_MM);
+  const cardH = Math.round(effH * PX_PER_MM);
+  const unrotW = Math.round(photoWidthMm * PX_PER_MM);
+  const unrotH = Math.round(photoHeightMm * PX_PER_MM);
   const gapPx = Math.round(gapMm * PX_PER_MM);
   const marginPx = Math.round(marginMm * PX_PER_MM);
 
@@ -661,7 +891,17 @@ export function buildPhotoPrintSheetCanvas(croppedCanvas, options = {}) {
     const x = startX + c * (cardW + gapPx);
     const y = startY + r * (cardH + gapPx);
 
-    ctx.drawImage(croppedCanvas, x, y, cardW, cardH);
+    if (rot === 0) {
+      ctx.drawImage(croppedCanvas, x, y, cardW, cardH);
+    } else {
+      ctx.save();
+      ctx.translate(x + cardW / 2, y + cardH / 2);
+      ctx.rotate((rot * Math.PI) / 180);
+      const dw = swap ? cardH : cardW;
+      const dh = swap ? cardW : cardH;
+      ctx.drawImage(croppedCanvas, -dw / 2, -dh / 2, dw, dh);
+      ctx.restore();
+    }
 
     if (showBorder) {
       ctx.save();

@@ -9,6 +9,7 @@ import {
   AUTO_STUDIO_ENHANCE,
   loadPhotoToCanvas,
   generatePortraitMask,
+  computeAutoPassportCrop,
   renderStudioPhotoCanvas,
   getCropOutputDimensions,
   renderCroppedPhotoCanvas,
@@ -52,11 +53,12 @@ export default function PhotoMakerView({ showToast }) {
   // ---- 3. Studio Processing Controls ----
   const [activeToolTab, setActiveToolTab] = useState('bg'); // 'bg' | 'enhance' | 'crop'
   const [removeBg, setRemoveBg] = useState(true);
-  const [bgColor, setBgColor] = useState('#2574C7');
-  const [studioGradient, setStudioGradient] = useState(true);
-  const [maskThreshold, setMaskThreshold] = useState(0.48);
-  const [edgeFeather, setEdgeFeather] = useState(2);
-  const [enhance, setEnhance] = useState({ ...DEFAULT_ENHANCE });
+  const [bgColor, setBgColor] = useState('#1005F9');
+  const [studioGradient, setStudioGradient] = useState(false);
+  const [autoStudioRelight, setAutoStudioRelight] = useState(true);
+  const [maskThreshold, setMaskThreshold] = useState(0.52);
+  const [edgeFeather, setEdgeFeather] = useState(1);
+  const [enhance, setEnhance] = useState({ ...AUTO_STUDIO_ENHANCE });
 
   // Brush refinement mode
   const [brushMode, setBrushMode] = useState('pan'); // 'pan' | 'erase' | 'restore'
@@ -86,6 +88,7 @@ export default function PhotoMakerView({ showToast }) {
   const [copyCount, setCopyCount] = useState(8);
   const [alignX, setAlignX] = useState('center');
   const [alignY, setAlignY] = useState('top');
+  const [sheetPhotoRotate, setSheetPhotoRotate] = useState(0);
   const [gapMm, setGapMm] = useState(4);
   const [marginMm, setMarginMm] = useState(8);
   const [showBorder, setShowBorder] = useState(true);
@@ -110,8 +113,8 @@ export default function PhotoMakerView({ showToast }) {
   );
 
   const sheetGrid = useMemo(
-    () => calculateSheetGrid(paperPresetId, sizeConfig.widthMm, sizeConfig.heightMm, marginMm, gapMm),
-    [paperPresetId, sizeConfig.widthMm, sizeConfig.heightMm, marginMm, gapMm]
+    () => calculateSheetGrid(paperPresetId, sizeConfig.widthMm, sizeConfig.heightMm, marginMm, gapMm, sheetPhotoRotate),
+    [paperPresetId, sizeConfig.widthMm, sizeConfig.heightMm, marginMm, gapMm, sheetPhotoRotate]
   );
 
   // Generate QR code locally via canvas
@@ -151,14 +154,23 @@ export default function PhotoMakerView({ showToast }) {
         setMaskVersion((v) => v + 1);
         setBgEngineLabel(seg.engine === 'mediapipe-ai' ? 'AI Portrait Cutout' : 'Studio Matting');
         setRemoveBg(true);
-        showToast(`${originLabel} loaded & background removed automatically!`);
+        setAutoStudioRelight(true);
+        setEnhance({ ...AUTO_STUDIO_ENHANCE });
+
+        // Auto-frame head & shoulders to exact BD Studio Passport proportions!
+        const autoCrop = computeAutoPassportCrop(seg.mask, canvas.width, canvas.height, sizeConfig);
+        setZoom(autoCrop.zoom);
+        setPanX(autoCrop.panX);
+        setPanY(autoCrop.panY);
+
+        showToast(`${originLabel} auto-framed, relit & studio background applied!`);
       } catch (err) {
         alert(`Failed to process photo: ${err.message}`);
       } finally {
         setProcessingMsg('');
       }
     },
-    [showToast]
+    [showToast, sizeConfig]
   );
 
   // Poll mobile QR relay every 2.2s while QR is active
@@ -242,6 +254,7 @@ export default function PhotoMakerView({ showToast }) {
         removeBg,
         bgColor,
         studioGradient,
+        autoStudioRelight,
         maskThreshold,
         edgeFeather,
         enhance
@@ -249,7 +262,7 @@ export default function PhotoMakerView({ showToast }) {
       setProcessedCanvas(out);
     }, 35);
     return () => clearTimeout(t);
-  }, [sourceCanvas, maskFloat, maskVersion, removeBg, bgColor, studioGradient, maskThreshold, edgeFeather, enhance]);
+  }, [sourceCanvas, maskFloat, maskVersion, removeBg, bgColor, studioGradient, autoStudioRelight, maskThreshold, edgeFeather, enhance]);
 
   // Re-render cropped photo when processed canvas or crop parameters change
   useEffect(() => {
@@ -289,6 +302,7 @@ export default function PhotoMakerView({ showToast }) {
       gapMm,
       alignX,
       alignY,
+      photoRotateDeg: sheetPhotoRotate,
       showBorder,
       borderColor,
       borderPx,
@@ -306,6 +320,7 @@ export default function PhotoMakerView({ showToast }) {
     gapMm,
     alignX,
     alignY,
+    sheetPhotoRotate,
     showBorder,
     borderColor,
     borderPx,
@@ -824,10 +839,26 @@ export default function PhotoMakerView({ showToast }) {
                   </button>
                   <button
                     type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => {
+                      if (!sourceCanvas || !maskFloat) return;
+                      const autoCrop = computeAutoPassportCrop(maskFloat, sourceCanvas.width, sourceCanvas.height, sizeConfig);
+                      setZoom(autoCrop.zoom);
+                      setPanX(autoCrop.panX);
+                      setPanY(autoCrop.panY);
+                      setRotationDeg(0);
+                      showToast('Auto Passport head & shoulder framing applied!');
+                    }}
+                    title="Auto center head & shoulders to exact passport framing"
+                  >
+                    <i className="fa-solid fa-user-check"></i> Auto Frame
+                  </button>
+                  <button
+                    type="button"
                     className="btn btn-sm btn-outline"
                     onClick={() => { setZoom(1.0); setPanX(0); setPanY(0); setRotationDeg(0); setFlipX(false); }}
                   >
-                    Center
+                    Reset
                   </button>
                 </div>
               </div>
@@ -899,20 +930,26 @@ export default function PhotoMakerView({ showToast }) {
 
                 {activeToolTab === 'enhance' && (
                   <div className="pm-control-card">
+                    <div className="pm-control-row-between" style={{ marginBottom: 12 }}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, cursor: 'pointer' }}>
+                        <input type="checkbox" checked={autoStudioRelight} onChange={(e) => setAutoStudioRelight(e.target.checked)} />
+                        <span>Auto Studio Relight (Fix Dark / Backlit Face)</span>
+                      </label>
+                    </div>
                     <div style={{ display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
                       <button
                         type="button"
                         className="btn btn-sm btn-primary"
-                        onClick={() => { setEnhance({ ...AUTO_STUDIO_ENHANCE }); showToast('Auto Studio Beauty Enhancement applied!'); }}
+                        onClick={() => { setAutoStudioRelight(true); setEnhance({ ...AUTO_STUDIO_ENHANCE }); showToast('Auto Studio Beauty & Relight applied!'); }}
                       >
                         <i className="fa-solid fa-wand-magic-sparkles"></i> Auto Studio Beauty
                       </button>
                       <button
                         type="button"
                         className="btn btn-sm btn-outline"
-                        onClick={() => setEnhance({ brightness: 0, contrast: 0, saturation: 0, warmth: 0, skinSmooth: 0, sharpness: 0 })}
+                        onClick={() => { setAutoStudioRelight(false); setEnhance({ brightness: 0, contrast: 0, saturation: 0, warmth: 0, skinSmooth: 0, sharpness: 0 }); }}
                       >
-                        Reset All
+                        Original Lighting
                       </button>
                     </div>
 
@@ -1062,6 +1099,31 @@ export default function PhotoMakerView({ showToast }) {
                 title="Fill entire sheet"
               >
                 Max ({sheetGrid.maxCopies})
+              </button>
+            </div>
+
+            <div className="nid-control-chip">
+              <span>Photo Rotate:</span>
+              {[0, 90, 180, 270].map((deg) => (
+                <button
+                  key={deg}
+                  type="button"
+                  className={`btn btn-sm ${sheetPhotoRotate === deg ? 'btn-primary' : 'btn-outline'}`}
+                  style={{ padding: '2px 7px' }}
+                  onClick={() => setSheetPhotoRotate(deg)}
+                  title={`Rotate photos ${deg}° on the print page`}
+                >
+                  {deg}°
+                </button>
+              ))}
+              <button
+                type="button"
+                className="btn btn-sm btn-outline"
+                style={{ padding: '2px 8px' }}
+                onClick={() => setSheetPhotoRotate((r) => (r + 90) % 360)}
+                title="Rotate all photos 90° clockwise on page"
+              >
+                <i className="fa-solid fa-rotate-right"></i>
               </button>
             </div>
 
