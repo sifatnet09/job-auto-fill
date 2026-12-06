@@ -5,12 +5,15 @@ import {
   PHOTO_SIZE_PRESETS,
   BG_COLOR_PRESETS,
   PAPER_PRESETS,
+  OUTFIT_PRESETS,
   DEFAULT_ENHANCE,
   AUTO_STUDIO_ENHANCE,
   loadPhotoToCanvas,
+  loadOutfitImage,
   generatePortraitMask,
   computeAutoPassportCrop,
   renderStudioPhotoCanvas,
+  compositeStudioOutfit,
   getCropOutputDimensions,
   renderCroppedPhotoCanvas,
   calculateSheetGrid,
@@ -59,7 +62,7 @@ export default function PhotoMakerView({ showToast }) {
   const [aiErrorMsg, setAiErrorMsg] = useState('');
 
   // ---- 3. Studio Processing Controls ----
-  const [activeToolTab, setActiveToolTab] = useState('bg'); // 'bg' | 'enhance' | 'crop'
+  const [activeToolTab, setActiveToolTab] = useState('bg'); // 'bg' | 'shirt' | 'enhance' | 'crop'
   const [removeBg, setRemoveBg] = useState(true);
   const [bgColor, setBgColor] = useState('#1005F9');
   const [studioGradient, setStudioGradient] = useState(false);
@@ -67,6 +70,11 @@ export default function PhotoMakerView({ showToast }) {
   const [maskThreshold, setMaskThreshold] = useState(0.52);
   const [edgeFeather, setEdgeFeather] = useState(1);
   const [enhance, setEnhance] = useState({ ...AUTO_STUDIO_ENHANCE });
+
+  // Auto Standard Studio Formal Shirt (seamless photorealistic collar & shoulder fit!)
+  const [outfitId, setOutfitId] = useState('shirt_lightblue');
+  const [outfitImg, setOutfitImg] = useState(null);
+  const [outfitAdjust, setOutfitAdjust] = useState({ offsetX: 0, offsetY: 0, scale: 1.0 });
 
   // Brush refinement mode
   const [brushMode, setBrushMode] = useState('pan'); // 'pan' | 'erase' | 'restore'
@@ -165,6 +173,9 @@ export default function PhotoMakerView({ showToast }) {
           setRawOriginalCanvas(canvas);
           setAiAppliedMode('');
           setAiErrorMsg('');
+          setOutfitAdjust({ offsetX: 0, offsetY: 0, scale: 1.0 });
+        } else {
+          setOutfitId('none');
         }
         setZoom(1.0);
         setPanX(0);
@@ -345,14 +356,33 @@ export default function PhotoMakerView({ showToast }) {
     ingestPhotoSource(dataUrl, 'Webcam Photo');
   };
 
-  // Re-render studio processed canvas when source, mask, bg, or enhance sliders change
+  // Load selected photorealistic studio shirt/blazer PNG
+  useEffect(() => {
+    let alive = true;
+    if (!outfitId || outfitId === 'none') {
+      setOutfitImg(null);
+      return;
+    }
+    loadOutfitImage(outfitId)
+      .then((img) => {
+        if (alive) setOutfitImg(img);
+      })
+      .catch(() => {
+        if (alive) setOutfitImg(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [outfitId]);
+
+  // Re-render studio processed canvas when source, mask, bg, enhance, or formal shirt changes
   useEffect(() => {
     if (!sourceCanvas) {
       setProcessedCanvas(null);
       return;
     }
     const t = setTimeout(() => {
-      const out = renderStudioPhotoCanvas(sourceCanvas, maskFloat, {
+      let out = renderStudioPhotoCanvas(sourceCanvas, maskFloat, {
         removeBg,
         bgColor,
         studioGradient,
@@ -361,10 +391,13 @@ export default function PhotoMakerView({ showToast }) {
         edgeFeather,
         enhance
       });
+      if (outfitId && outfitId !== 'none' && outfitImg && maskFloat) {
+        out = compositeStudioOutfit(out, maskFloat, outfitId, outfitImg, outfitAdjust, bgColor, studioGradient);
+      }
       setProcessedCanvas(out);
     }, 35);
     return () => clearTimeout(t);
-  }, [sourceCanvas, maskFloat, maskVersion, removeBg, bgColor, studioGradient, autoStudioRelight, maskThreshold, edgeFeather, enhance]);
+  }, [sourceCanvas, maskFloat, maskVersion, removeBg, bgColor, studioGradient, autoStudioRelight, maskThreshold, edgeFeather, enhance, outfitId, outfitImg, outfitAdjust]);
 
   // Re-render cropped photo when processed canvas or crop parameters change
   useEffect(() => {
@@ -831,6 +864,13 @@ export default function PhotoMakerView({ showToast }) {
               </button>
               <button
                 type="button"
+                className={`btn btn-sm ${activeToolTab === 'shirt' ? 'btn-primary' : 'btn-outline'}`}
+                onClick={() => setActiveToolTab('shirt')}
+              >
+                <i className="fa-solid fa-shirt"></i> Formal Shirt
+              </button>
+              <button
+                type="button"
                 className={`btn btn-sm ${activeToolTab === 'enhance' ? 'btn-primary' : 'btn-outline'}`}
                 onClick={() => setActiveToolTab('enhance')}
               >
@@ -1116,6 +1156,97 @@ export default function PhotoMakerView({ showToast }) {
                       </label>
                       <input type="range" min={0} max={5} step={1} value={edgeFeather} onChange={(e) => setEdgeFeather(Number(e.target.value))} disabled={!removeBg} />
                     </div>
+                  </div>
+                )}
+
+                {activeToolTab === 'shirt' && (
+                  <div className="pm-control-card">
+                    <label className="pm-field-label">Auto Standard Formal Shirt (Seamless Neck &amp; Shadow Fit)</label>
+                    <div className="pm-size-grid">
+                      {OUTFIT_PRESETS.map((o) => (
+                        <button
+                          key={o.id}
+                          type="button"
+                          className={`pm-size-card ${outfitId === o.id ? 'active' : ''}`}
+                          onClick={() => {
+                            setOutfitId(o.id);
+                            setOutfitAdjust({ offsetX: 0, offsetY: 0, scale: 1.0 });
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            {o.src ? (
+                              <img src={o.src} alt={o.label} style={{ width: 34, height: 26, objectFit: 'contain', background: '#f1f5f9', borderRadius: 4, border: '1px solid #cbd5e1' }} />
+                            ) : (
+                              <span style={{ width: 34, height: 26, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', background: '#f1f5f9', borderRadius: 4, border: '1px solid #cbd5e1' }}>
+                                <i className="fa-solid fa-user"></i>
+                              </span>
+                            )}
+                            <div>
+                              <strong>{o.label}</strong>
+                              <span style={{ display: 'block' }}>{o.desc}</span>
+                            </div>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+
+                    {outfitId !== 'none' && (
+                      <>
+                        <div className="pm-slider-group" style={{ marginTop: 14 }}>
+                          <label>
+                            <span>Collar Up / Down Fine-Tune</span>
+                            <strong>{Math.round(outfitAdjust.offsetY * 100)}%</strong>
+                          </label>
+                          <input
+                            type="range"
+                            min={-0.12}
+                            max={0.12}
+                            step={0.005}
+                            value={outfitAdjust.offsetY}
+                            onChange={(e) => setOutfitAdjust((a) => ({ ...a, offsetY: Number(e.target.value) }))}
+                          />
+                        </div>
+
+                        <div className="pm-slider-group">
+                          <label>
+                            <span>Collar Left / Right Fine-Tune</span>
+                            <strong>{Math.round(outfitAdjust.offsetX * 100)}%</strong>
+                          </label>
+                          <input
+                            type="range"
+                            min={-0.10}
+                            max={0.10}
+                            step={0.005}
+                            value={outfitAdjust.offsetX}
+                            onChange={(e) => setOutfitAdjust((a) => ({ ...a, offsetX: Number(e.target.value) }))}
+                          />
+                        </div>
+
+                        <div className="pm-slider-group">
+                          <label>
+                            <span>Shirt Width / Scale</span>
+                            <strong>{Math.round(outfitAdjust.scale * 100)}%</strong>
+                          </label>
+                          <input
+                            type="range"
+                            min={0.78}
+                            max={1.35}
+                            step={0.02}
+                            value={outfitAdjust.scale}
+                            onChange={(e) => setOutfitAdjust((a) => ({ ...a, scale: Number(e.target.value) }))}
+                          />
+                        </div>
+
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-outline"
+                          style={{ marginTop: 10 }}
+                          onClick={() => setOutfitAdjust({ offsetX: 0, offsetY: 0, scale: 1.0 })}
+                        >
+                          <i className="fa-solid fa-rotate-left"></i> Reset Auto Neck Fit
+                        </button>
+                      </>
+                    )}
                   </div>
                 )}
 

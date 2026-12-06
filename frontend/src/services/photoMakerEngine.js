@@ -39,6 +39,306 @@ export const PAPER_PRESETS = [
   { id: '4r_landscape', label: '4R Landscape (152 × 102 mm)', widthMm: 152, heightMm: 102 }
 ];
 
+export const OUTFIT_PRESETS = [
+  {
+    id: 'shirt_lightblue',
+    label: 'Light Blue Shirt',
+    desc: 'Standard BD Passport Shirt (No Tie)',
+    src: '/images/outfits/shirt_lightblue.png',
+    collarCenterX: 0.4994,
+    collarWidth: 0.2033,
+    holeTopY: 0.1548,
+    holeBotY: 0.3646
+  },
+  {
+    id: 'shirt_white',
+    label: 'White Formal Shirt',
+    desc: 'Pure White Dress Shirt (No Tie)',
+    src: '/images/outfits/shirt_white.png',
+    collarCenterX: 0.5006,
+    collarWidth: 0.1967,
+    holeTopY: 0.1592,
+    holeBotY: 0.369
+  },
+  {
+    id: 'suit_blazer',
+    label: 'Black Blazer & Tie',
+    desc: 'Formal Coat, White Shirt & Tie',
+    src: '/images/outfits/suit_blazer.png',
+    collarCenterX: 0.5011,
+    collarWidth: 0.18,
+    holeTopY: 0.1265,
+    holeBotY: 0.2545
+  },
+  {
+    id: 'none',
+    label: 'Original Outfit',
+    desc: 'Keep person’s original clothing',
+    src: null
+  }
+];
+
+const cachedOutfitImages = {};
+
+export async function loadOutfitImage(outfitId) {
+  const preset = OUTFIT_PRESETS.find((o) => o.id === outfitId);
+  if (!preset || !preset.src) return null;
+  if (cachedOutfitImages[outfitId]) return cachedOutfitImages[outfitId];
+  const img = await new Promise((resolve, reject) => {
+    const el = new Image();
+    el.crossOrigin = 'anonymous';
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error(`Failed to load outfit ${preset.label}`));
+    el.src = preset.src;
+  });
+  cachedOutfitImages[outfitId] = img;
+  return img;
+}
+
+/**
+ * Automatically detects the person's neck pinch, collar base, head center, and shoulder width
+ * from the HD segmentation mask so the formal shirt fits seamlessly around the real neck!
+ */
+export function detectPortraitNeckGeometry(maskFloat, W, H) {
+  if (!maskFloat || !W || !H) return null;
+
+  let topHeadY = -1;
+  const rowMin = new Int32Array(H).fill(-1);
+  const rowMax = new Int32Array(H).fill(-1);
+  const rowW = new Int32Array(H).fill(0);
+
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    let mn = W;
+    let mx = -1;
+    let cnt = 0;
+    for (let x = 0; x < W; x += 2) {
+      if (maskFloat[row + x] >= 0.55) {
+        if (x < mn) mn = x;
+        if (x > mx) mx = x;
+        cnt++;
+      }
+    }
+    if (cnt >= Math.max(4, Math.floor(W * 0.02)) && mx > mn) {
+      rowMin[y] = mn;
+      rowMax[y] = mx;
+      rowW[y] = mx - mn;
+      if (topHeadY < 0) topHeadY = y;
+    }
+  }
+  if (topHeadY < 0) return null;
+
+  // 1. Find widest head row (ears/temples) in top 12%..42% below topHeadY
+  const personH = Math.max(100, H - topHeadY);
+  const headScanStart = Math.min(H - 1, topHeadY + Math.floor(personH * 0.14));
+  const headScanEnd = Math.min(H - 1, topHeadY + Math.floor(personH * 0.44));
+  let headPeakW = 0;
+  let headPeakY = headScanStart;
+  for (let y = headScanStart; y <= headScanEnd; y++) {
+    if (rowW[y] > headPeakW) {
+      headPeakW = rowW[y];
+      headPeakY = y;
+    }
+  }
+  if (headPeakW < W * 0.12) return null;
+
+  // 2. Find narrowest neck pinch below headPeakY (typically 42%..74% of personH)
+  const neckScanStart = Math.min(H - 1, headPeakY + Math.floor(personH * 0.12));
+  const neckScanEnd = Math.min(H - 1, topHeadY + Math.floor(personH * 0.78));
+  let neckY = Math.min(H - 1, headPeakY + Math.floor(personH * 0.28));
+  let neckW = headPeakW;
+  for (let y = neckScanStart; y <= neckScanEnd; y++) {
+    if (rowW[y] > headPeakW * 0.22 && rowW[y] < neckW) {
+      neckW = rowW[y];
+      neckY = y;
+    }
+  }
+
+  // Average neck horizontal center around neckY
+  let sumMidX = 0;
+  let midCnt = 0;
+  for (let y = Math.max(0, neckY - 8); y <= Math.min(H - 1, neckY + 8); y++) {
+    if (rowW[y] > 0) {
+      sumMidX += (rowMin[y] + rowMax[y]) * 0.5;
+      midCnt++;
+    }
+  }
+  const neckCenterX = midCnt > 0 ? sumMidX / midCnt : W * 0.5;
+
+  // 3. Find where neck starts flaring into shoulders (base of neck / collar rest line)
+  let collarBaseY = neckY;
+  const flareTarget = neckW * 1.18;
+  for (let y = neckY; y <= Math.min(H - 1, neckY + Math.floor(personH * 0.18)); y++) {
+    if (rowW[y] >= flareTarget) {
+      collarBaseY = y;
+      break;
+    }
+  }
+  // If flare wasn't steep, step slightly down from neck pinch
+  if (collarBaseY === neckY) {
+    collarBaseY = Math.min(H - 1, neckY + Math.round(neckW * 0.16));
+  }
+
+  // 4. Measure real shoulder width below collarBaseY
+  let shoulderW = neckW * 2.75;
+  for (let y = collarBaseY; y < Math.min(H, collarBaseY + Math.floor(personH * 0.30)); y += 2) {
+    if (rowW[y] > shoulderW) shoulderW = rowW[y];
+  }
+
+  // Clamp neckWidth to anatomically realistic range relative to headPeakW (0.48..0.72 of headPeakW)
+  const cleanNeckW = clamp(neckW, headPeakW * 0.46, headPeakW * 0.74);
+
+  return {
+    topHeadY,
+    headPeakW,
+    neckY,
+    collarBaseY,
+    neckCenterX,
+    neckWidth: cleanNeckW,
+    shoulderWidth: Math.max(shoulderW, cleanNeckW * 2.8)
+  };
+}
+
+/**
+ * Composites a photorealistic formal studio shirt/blazer seamlessly onto the processed studio canvas:
+ * - Cleanly clears old casual t-shirt/polo pixels outside the new shirt silhouette (zero collar/sleeve leak!)
+ * - Preserves the person's real neck skin inside the open V-collar
+ * - Casts a subtle realistic ambient occlusion shadow from the collar onto the neck skin
+ */
+export function compositeStudioOutfit(studioCanvas, maskFloat, outfitId, outfitImg, outfitAdjust = {}, bgColor = '#1005F9', studioGradient = false) {
+  if (!studioCanvas || !outfitImg || !outfitId || outfitId === 'none') return studioCanvas;
+  const preset = OUTFIT_PRESETS.find((o) => o.id === outfitId);
+  if (!preset) return studioCanvas;
+
+  const W = studioCanvas.width;
+  const H = studioCanvas.height;
+  const geom = detectPortraitNeckGeometry(maskFloat, W, H);
+  if (!geom) return studioCanvas;
+
+  const { offsetX = 0, offsetY = 0, scale = 1.0 } = outfitAdjust || {};
+
+  // Compute exact shirt placement anchored to detected neck & shoulders
+  const targetCollarW = geom.neckWidth * 1.12 * scale;
+  const shirtDrawW = Math.max(
+    targetCollarW / preset.collarWidth,
+    geom.shoulderWidth * 1.12 * scale
+  );
+  const shirtDrawH = shirtDrawW * (outfitImg.height / outfitImg.width);
+
+  const drawX = geom.neckCenterX - shirtDrawW * preset.collarCenterX + offsetX * W;
+  const drawY = geom.collarBaseY - shirtDrawH * (preset.holeTopY + 0.045) + offsetY * H;
+
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = W;
+  outCanvas.height = H;
+  const ctx = outCanvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(studioCanvas, 0, 0);
+
+  // Step 1: Erase protruding original casual t-shirt / polo collar outside the neck column below collar top
+  // so ZERO old stripes/collar peek out behind the new formal shirt shoulders!
+  const imgData = ctx.getImageData(0, 0, W, H);
+  const d = imgData.data;
+  const bgRgb = hexToRgb(bgColor);
+
+  // Pre-render the positioned shirt onto an offscreen canvas so we know its exact pixel alpha
+  const shirtLayer = document.createElement('canvas');
+  shirtLayer.width = W;
+  shirtLayer.height = H;
+  const sCtx = shirtLayer.getContext('2d', { willReadFrequently: true });
+  sCtx.imageSmoothingEnabled = true;
+  sCtx.imageSmoothingQuality = 'high';
+  sCtx.drawImage(outfitImg, drawX, drawY, shirtDrawW, shirtDrawH);
+  const sData = sCtx.getImageData(0, 0, W, H).data;
+
+  const collarTopPx = drawY + shirtDrawH * preset.holeTopY;
+  const collarVBotPx = drawY + shirtDrawH * preset.holeBotY;
+  const neckHalfW = geom.neckWidth * 0.56 * scale;
+  const neckCX = geom.neckCenterX + offsetX * W;
+
+  // Sample average real neck skin tone (just above collarTopPx inside neck column) to clean any high old t-shirt collar inside the V-opening
+  let skinR = 0, skinG = 0, skinB = 0, skinCnt = 0;
+  const sampleY0 = Math.max(0, Math.floor(collarTopPx - geom.neckWidth * 0.25));
+  const sampleY1 = Math.min(H - 1, Math.floor(collarTopPx + geom.neckWidth * 0.12));
+  for (let y = sampleY0; y <= sampleY1; y += 2) {
+    for (let x = Math.max(0, Math.floor(neckCX - neckHalfW * 0.65)); x <= Math.min(W - 1, Math.floor(neckCX + neckHalfW * 0.65)); x += 2) {
+      const i = (y * W + x) * 4;
+      const r = d[i], g = d[i + 1], b = d[i + 2];
+      if (r > 70 && r > b + 12 && r > g - 4) {
+        skinR += r; skinG += g; skinB += b; skinCnt++;
+      }
+    }
+  }
+  const hasSkinTone = skinCnt > 12;
+  const avgSkinR = hasSkinTone ? skinR / skinCnt : 185;
+  const avgSkinG = hasSkinTone ? skinG / skinCnt : 138;
+  const avgSkinB = hasSkinTone ? skinB / skinCnt : 115;
+
+  const eraseStartY = Math.max(0, Math.floor(collarTopPx - 4));
+  for (let y = eraseStartY; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 4;
+      const sa = sData[i + 3];
+      if (sa > 240) continue; // completely covered by formal shirt anyway
+
+      const dxNeck = Math.abs(x - neckCX);
+      const inNeckV = y <= collarVBotPx + 6 && dxNeck <= neckHalfW * (1 - clamp((y - collarTopPx) / Math.max(1, (collarVBotPx - collarTopPx) * 1.4), 0, 0.72));
+
+      if (inNeckV) {
+        // Inside the open V-collar: keep real neck skin, but smoothly replace any old bright/striped t-shirt collar fabric peeking inside the V!
+        if (hasSkinTone && y > collarTopPx + 4) {
+          const r = d[i], g = d[i + 1], b = d[i + 2];
+          const colorDiffFromSkin = Math.abs(r - avgSkinR) + Math.abs(g - avgSkinG) + Math.abs(b - avgSkinB);
+          // If this pixel looks like old clothing (not skin, e.g. white/striped collar or dark tee)
+          if (colorDiffFromSkin > 78 && (r > avgSkinR + 28 || b > avgSkinB + 26 || (r - b) < 10)) {
+            // Subtle darker neck-hollow shading toward bottom of V
+            const depthShade = 1 - clamp((y - collarTopPx) / Math.max(1, (collarVBotPx - collarTopPx) * 1.6), 0, 0.16);
+            d[i] = clamp(Math.round(avgSkinR * depthShade), 0, 255);
+            d[i + 1] = clamp(Math.round(avgSkinG * depthShade), 0, 255);
+            d[i + 2] = clamp(Math.round(avgSkinB * depthShade), 0, 255);
+          }
+        }
+      } else {
+        // Outside the neck & outside the new shirt: erase old casual t-shirt/shoulders back to clean studio background!
+        if (!bgRgb) {
+          d[i + 3] = 0;
+        } else {
+          let br = bgRgb.r, bg = bgRgb.g, bb = bgRgb.b;
+          if (studioGradient && !(br > 245 && bg > 245 && bb > 245)) {
+            const nx = (x / W - 0.5) * 1.4;
+            const ny = (y / H - 0.38) * 1.4;
+            const shade = 1.07 - Math.min(1.2, Math.hypot(nx, ny)) * 0.14;
+            br = clamp(br * shade, 0, 255);
+            bg = clamp(bg * shade, 0, 255);
+            bb = clamp(bb * shade, 0, 255);
+          }
+          // Soft 8px vertical fade at the top edge of the shoulder-erase band so chin/jaw/hair are never hard-cut
+          const fadeY = clamp((y - eraseStartY) / 10, 0, 1);
+          const fadeX = clamp((dxNeck - neckHalfW * 0.88) / 10, 0, 1);
+          const eraseW = fadeY * fadeX;
+          if (eraseW > 0) {
+            d[i] = Math.round(d[i] * (1 - eraseW) + br * eraseW);
+            d[i + 1] = Math.round(d[i + 1] * (1 - eraseW) + bg * eraseW);
+            d[i + 2] = Math.round(d[i + 2] * (1 - eraseW) + bb * eraseW);
+          }
+        }
+      }
+    }
+  }
+  ctx.putImageData(imgData, 0, 0);
+
+  // Step 2: Paint soft realistic contact shadow along the collar rim onto the neck skin (3D realism!)
+  ctx.save();
+  ctx.filter = 'blur(6px)';
+  ctx.globalAlpha = 0.22;
+  ctx.drawImage(shirtLayer, 0, -2);
+  ctx.restore();
+
+  // Step 3: Composite the crisp photorealistic formal shirt cleanly on top
+  ctx.drawImage(shirtLayer, 0, 0);
+
+  return outCanvas;
+}
+
 export const DEFAULT_ENHANCE = {
   brightness: 6,
   contrast: 10,
