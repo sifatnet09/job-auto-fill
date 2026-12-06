@@ -8,6 +8,7 @@ export default function Sidebar({ activeView, onSwitchView, currentUser, onLogou
     { id: 'view-navy-job', icon: 'fa-solid fa-anchor', label: 'Navy Job' },
     { id: 'view-air-force-job', icon: 'fa-solid fa-jet-fighter', label: 'Air Force Job' },
     { id: 'view-nid-maker', icon: 'fa-solid fa-id-card', label: 'NID Card Maker' },
+    { id: 'view-photomaker', icon: 'fa-solid fa-camera-retro', label: 'Photomaker' },
     { id: 'view-customers', icon: 'fa-solid fa-users', label: 'Customer Profiles' },
     { id: 'view-keys', icon: 'fa-solid fa-key', label: 'Developer API Keys' }
   ];

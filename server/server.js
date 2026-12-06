@@ -48,6 +48,45 @@ app.get('/api/dashboard/stats', Auth.verifyToken, (req, res) => {
   });
 });
 
+// Photomaker Ephemeral Mobile QR Relay (in-memory only, auto-purged after desktop fetch or 15 min TTL)
+const photoMakerRelayStore = new Map();
+setInterval(() => {
+  const cutoff = Date.now() - 15 * 60 * 1000;
+  for (const [k, v] of photoMakerRelayStore.entries()) {
+    if (v.createdAt < cutoff) photoMakerRelayStore.delete(k);
+  }
+}, 60 * 1000).unref();
+
+app.post('/api/photomaker/session/:token/upload', (req, res) => {
+  const token = String(req.params.token || '');
+  if (!/^pm_[a-zA-Z0-9_-]{12,64}$/.test(token)) {
+    return res.status(400).json({ success: false, message: 'Invalid Photomaker session token.' });
+  }
+  const dataUrl = String(req.body?.dataUrl || '');
+  if (!/^data:image\/[a-zA-Z0-9.+-]+;base64,/.test(dataUrl) || dataUrl.length > 14 * 1024 * 1024) {
+    return res.status(400).json({ success: false, message: 'Invalid or oversized image data.' });
+  }
+  photoMakerRelayStore.set(token, {
+    dataUrl,
+    uploadedAt: new Date().toISOString(),
+    createdAt: Date.now()
+  });
+  res.json({ success: true, message: 'Photo sent to desktop Photomaker!' });
+});
+
+app.get('/api/photomaker/session/:token', Auth.verifyToken, (req, res) => {
+  const token = String(req.params.token || '');
+  const entry = photoMakerRelayStore.get(token);
+  if (!entry) return res.json({ success: true, ready: false });
+  photoMakerRelayStore.delete(token);
+  res.json({ success: true, ready: true, dataUrl: entry.dataUrl, uploadedAt: entry.uploadedAt });
+});
+
+app.delete('/api/photomaker/session/:token', Auth.verifyToken, (req, res) => {
+  photoMakerRelayStore.delete(String(req.params.token || ''));
+  res.json({ success: true });
+});
+
 // Health check endpoint
 app.get('/api/health', (req, res) => {
   res.json({

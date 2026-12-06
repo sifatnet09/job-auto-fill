@@ -481,6 +481,85 @@ export default {
         }
       }
 
+      // ==================== 8B. PHOTOMAKER EPHEMERAL MOBILE QR RELAY ====================
+      // Transfers a photo from smartphone camera to desktop browser temporarily without saving to Firestore
+      if (path.startsWith('/api/photomaker/session/')) {
+        const parts = path.split('/').filter(Boolean); // ['api', 'photomaker', 'session', token, ...]
+        const token = parts[3] || '';
+        const subAction = parts[4] || '';
+        if (!/^pm_[a-zA-Z0-9_-]{12,64}$/.test(token)) {
+          return json({ success: false, message: 'Invalid Photomaker session token.' }, 400);
+        }
+        const tempKey = `tmp/photomaker/${token}.jpg`;
+
+        // Public mobile upload (authorized solely by the high-entropy one-time QR token)
+        if (subAction === 'upload' && method === 'POST') {
+          if (!env.STORAGE_BUCKET) {
+            return json({ success: false, message: 'Relay storage unavailable.' }, 503);
+          }
+          let bytes = null;
+          let contentType = 'image/jpeg';
+          const ct = request.headers.get('content-type') || '';
+          if (ct.includes('multipart/form-data')) {
+            const form = await request.formData();
+            const file = form.get('photo');
+            if (!file || typeof file === 'string') {
+              return json({ success: false, message: 'No photo uploaded.' }, 400);
+            }
+            bytes = new Uint8Array(await file.arrayBuffer());
+            contentType = file.type || 'image/jpeg';
+          } else {
+            const body = await readJson(request);
+            const dataUrl = String(body.dataUrl || '');
+            const m = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+            if (!m) {
+              return json({ success: false, message: 'Invalid image payload.' }, 400);
+            }
+            contentType = m[1];
+            const bin = atob(m[2]);
+            bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          }
+          if (!bytes || bytes.length === 0 || bytes.length > 10 * 1024 * 1024) {
+            return json({ success: false, message: 'Photo must be under 10 MB.' }, 400);
+          }
+          await env.STORAGE_BUCKET.put(tempKey, bytes, {
+            httpMetadata: { contentType },
+            customMetadata: { uploadedAt: new Date().toISOString() }
+          });
+          return json({ success: true, message: 'Photo sent to desktop Photomaker!' });
+        }
+
+        // Desktop admin polls for uploaded mobile photo and immediately purges temp object after fetch
+        if (!subAction && method === 'GET') {
+          const decoded = await requireAuth(request, env);
+          if (!decoded) return json({ success: false, message: 'Unauthorized' }, 401);
+          if (!env.STORAGE_BUCKET) return json({ success: true, ready: false });
+          const obj = await env.STORAGE_BUCKET.get(tempKey);
+          if (!obj) return json({ success: true, ready: false });
+          const buf = new Uint8Array(await obj.arrayBuffer());
+          const contentType = obj.httpMetadata?.contentType || 'image/jpeg';
+          let binary = '';
+          const chunk = 0x8000;
+          for (let i = 0; i < buf.length; i += chunk) {
+            binary += String.fromCharCode(...buf.subarray(i, i + chunk));
+          }
+          const dataUrl = `data:${contentType};base64,${btoa(binary)}`;
+          const uploadedAt = obj.customMetadata?.uploadedAt || new Date().toISOString();
+          await env.STORAGE_BUCKET.delete(tempKey).catch(() => {});
+          return json({ success: true, ready: true, dataUrl, uploadedAt });
+        }
+
+        if (!subAction && method === 'DELETE') {
+          const decoded = await requireAuth(request, env);
+          if (!decoded) return json({ success: false, message: 'Unauthorized' }, 401);
+          if (env.STORAGE_BUCKET) {
+            await env.STORAGE_BUCKET.delete(tempKey).catch(() => {});
+          }
+          return json({ success: true });
+        }
+      }
+
       // ==================== 9. STATIC ASSETS & SPA FALLBACK ====================
       if (env.ASSETS) {
         const assetRes = await env.ASSETS.fetch(request);

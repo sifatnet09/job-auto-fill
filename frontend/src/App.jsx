@@ -12,6 +12,8 @@ import CustomerModal from './components/CustomerModal.jsx';
 import ApiKeysView from './components/ApiKeysView.jsx';
 import StaffView from './components/StaffView.jsx';
 import NidCardMakerView from './components/NidCardMakerView.jsx';
+import PhotoMakerView from './components/PhotoMakerView.jsx';
+import MobilePhotoUploadPage from './components/MobilePhotoUploadPage.jsx';
 
 const ACTIVE_VIEW_KEY = 'govfill_active_view';
 const USER_CACHE_KEY = 'govfill_user_cache';
@@ -43,7 +45,7 @@ const PDF_PARSER_VIEWS = {
   }
 };
 
-const VALID_VIEWS = ['view-dashboard', ...Object.keys(PDF_PARSER_VIEWS), 'view-nid-maker', 'view-customers', 'view-keys', 'view-staff'];
+const VALID_VIEWS = ['view-dashboard', ...Object.keys(PDF_PARSER_VIEWS), 'view-nid-maker', 'view-photomaker', 'view-customers', 'view-keys', 'view-staff'];
 
 function readCachedUser() {
   try {
@@ -55,6 +57,12 @@ function readCachedUser() {
 }
 
 export default function App() {
+  // Public mobile-friendly QR camera upload portal (no admin login needed on phone)
+  const mobilePhotoToken = new URLSearchParams(window.location.search).get('mobile-photo') || '';
+  if (/^pm_[a-zA-Z0-9_-]{12,64}$/.test(mobilePhotoToken)) {
+    return <MobilePhotoUploadPage sessionToken={mobilePhotoToken} />;
+  }
+
   const initialCachedUser = API.isAuthenticated() ? readCachedUser() : null;
   const [booting, setBooting] = useState(Boolean(API.isAuthenticated() && !initialCachedUser));
   const [currentUser, setCurrentUser] = useState(initialCachedUser);
@@ -239,6 +247,10 @@ export default function App() {
 
         {activeView === 'view-nid-maker' && (
           <NidCardMakerView showToast={showToast} />
+        )}
+
+        {activeView === 'view-photomaker' && (
+          <PhotoMakerView showToast={showToast} />
         )}
 
         {activeView === 'view-customers' && (

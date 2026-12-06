@@ -146,5 +146,25 @@ export const API = {
 
   getDashboardStats() {
     return this.request('/api/dashboard/stats');
+  },
+
+  pollPhotoMakerSession(token) {
+    return this.request(`/api/photomaker/session/${encodeURIComponent(token)}`);
+  },
+
+  clearPhotoMakerSession(token) {
+    return this.request(`/api/photomaker/session/${encodeURIComponent(token)}`, { method: 'DELETE' });
+  },
+
+  async uploadMobilePhotoToSession(token, dataUrl) {
+    const url = `${this.getBaseUrl()}/api/photomaker/session/${encodeURIComponent(token)}/upload`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dataUrl })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || `Upload failed (${res.status})`);
+    return data;
   }
 };

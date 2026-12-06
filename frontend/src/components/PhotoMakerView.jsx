@@ -1,0 +1,1162 @@
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import QRCode from 'qrcode';
+import { API } from '../services/api.js';
+import {
+  PHOTO_SIZE_PRESETS,
+  BG_COLOR_PRESETS,
+  PAPER_PRESETS,
+  DEFAULT_ENHANCE,
+  AUTO_STUDIO_ENHANCE,
+  loadPhotoToCanvas,
+  generatePortraitMask,
+  renderStudioPhotoCanvas,
+  getCropOutputDimensions,
+  renderCroppedPhotoCanvas,
+  calculateSheetGrid,
+  buildPhotoPrintSheetCanvas,
+  buildSheetPdfBlob
+} from '../services/photoMakerEngine.js';
+
+function createSessionToken() {
+  const bytes = new Uint8Array(16);
+  if (window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `pm_${hex}`;
+}
+
+export default function PhotoMakerView({ showToast }) {
+  // ---- 1. Mobile QR Session State ----
+  const [sessionToken, setSessionToken] = useState(() => createSessionToken());
+  const [qrDataUrl, setQrDataUrl] = useState('');
+  const [qrActive, setQrActive] = useState(true);
+  const [mobileReceivedCount, setMobileReceivedCount] = useState(0);
+
+  // ---- 2. Photo Source & Mask State ----
+  const fileInputRef = useRef(null);
+  const webcamVideoRef = useRef(null);
+  const webcamStreamRef = useRef(null);
+  const [webcamOpen, setWebcamOpen] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+
+  const [sourceCanvas, setSourceCanvas] = useState(null);
+  const [maskFloat, setMaskFloat] = useState(null);
+  const [originalMaskFloat, setOriginalMaskFloat] = useState(null);
+  const [maskVersion, setMaskVersion] = useState(0);
+  const [bgEngineLabel, setBgEngineLabel] = useState('');
+  const [processingMsg, setProcessingMsg] = useState('');
+
+  // ---- 3. Studio Processing Controls ----
+  const [activeToolTab, setActiveToolTab] = useState('bg'); // 'bg' | 'enhance' | 'crop'
+  const [removeBg, setRemoveBg] = useState(true);
+  const [bgColor, setBgColor] = useState('#2574C7');
+  const [studioGradient, setStudioGradient] = useState(true);
+  const [maskThreshold, setMaskThreshold] = useState(0.48);
+  const [edgeFeather, setEdgeFeather] = useState(2);
+  const [enhance, setEnhance] = useState({ ...DEFAULT_ENHANCE });
+
+  // Brush refinement mode
+  const [brushMode, setBrushMode] = useState('pan'); // 'pan' | 'erase' | 'restore'
+  const [brushSize, setBrushSize] = useState(26);
+
+  // ---- 4. Cropping & Framing Controls ----
+  const [sizePresetId, setSizePresetId] = useState('bd_passport');
+  const [customWidthMm, setCustomWidthMm] = useState(40);
+  const [customHeightMm, setCustomHeightMm] = useState(50);
+  const [zoom, setZoom] = useState(1.0);
+  const [panX, setPanX] = useState(0);
+  const [panY, setPanY] = useState(0);
+  const [rotationDeg, setRotationDeg] = useState(0);
+  const [flipX, setFlipX] = useState(false);
+  const [showFaceGuide, setShowFaceGuide] = useState(true);
+
+  const cropStageRef = useRef(null);
+  const dragStateRef = useRef(null);
+
+  // Rendered outputs
+  const [processedCanvas, setProcessedCanvas] = useState(null);
+  const [croppedPreviewUrl, setCroppedPreviewUrl] = useState('');
+  const croppedCanvasRef = useRef(null);
+
+  // ---- 5. Print Sheet Controls ----
+  const [paperPresetId, setPaperPresetId] = useState('a4_portrait');
+  const [copyCount, setCopyCount] = useState(8);
+  const [alignX, setAlignX] = useState('center');
+  const [alignY, setAlignY] = useState('top');
+  const [gapMm, setGapMm] = useState(4);
+  const [marginMm, setMarginMm] = useState(8);
+  const [showBorder, setShowBorder] = useState(true);
+  const [borderColor, setBorderColor] = useState('#1e293b');
+  const [borderPx, setBorderPx] = useState(2);
+  const [showCutGuides, setShowCutGuides] = useState(true);
+
+  const [sheetPreviewUrl, setSheetPreviewUrl] = useState('');
+  const sheetCanvasRef = useRef(null);
+
+  const mobilePortalUrl = useMemo(() => {
+    const origin =
+      window.location.protocol === 'file:' || !window.location.host
+        ? 'http://localhost:5000'
+        : window.location.origin;
+    return `${origin}/?mobile-photo=${sessionToken}`;
+  }, [sessionToken]);
+
+  const sizeConfig = useMemo(
+    () => getCropOutputDimensions(sizePresetId, customWidthMm, customHeightMm),
+    [sizePresetId, customWidthMm, customHeightMm]
+  );
+
+  const sheetGrid = useMemo(
+    () => calculateSheetGrid(paperPresetId, sizeConfig.widthMm, sizeConfig.heightMm, marginMm, gapMm),
+    [paperPresetId, sizeConfig.widthMm, sizeConfig.heightMm, marginMm, gapMm]
+  );
+
+  // Generate QR code locally via canvas
+  useEffect(() => {
+    let alive = true;
+    QRCode.toDataURL(mobilePortalUrl, {
+      width: 220,
+      margin: 2,
+      color: { dark: '#0f172a', light: '#ffffff' }
+    })
+      .then((url) => {
+        if (alive) setQrDataUrl(url);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [mobilePortalUrl]);
+
+  // Process any incoming photo (from Mobile QR, PC file, or Webcam)
+  const ingestPhotoSource = useCallback(
+    async (source, originLabel = 'Photo') => {
+      setProcessingMsg(`Loading ${originLabel}...`);
+      try {
+        const canvas = await loadPhotoToCanvas(source, 1400);
+        setSourceCanvas(canvas);
+        setZoom(1.0);
+        setPanX(0);
+        setPanY(0);
+        setRotationDeg(0);
+        setFlipX(false);
+        setBrushMode('pan');
+
+        const seg = await generatePortraitMask(canvas, (msg) => setProcessingMsg(msg));
+        setMaskFloat(seg.mask);
+        setOriginalMaskFloat(new Float32Array(seg.mask));
+        setMaskVersion((v) => v + 1);
+        setBgEngineLabel(seg.engine === 'mediapipe-ai' ? 'AI Portrait Cutout' : 'Studio Matting');
+        setRemoveBg(true);
+        showToast(`${originLabel} loaded & background removed automatically!`);
+      } catch (err) {
+        alert(`Failed to process photo: ${err.message}`);
+      } finally {
+        setProcessingMsg('');
+      }
+    },
+    [showToast]
+  );
+
+  // Poll mobile QR relay every 2.2s while QR is active
+  useEffect(() => {
+    if (!qrActive || !sessionToken) return;
+    let stopped = false;
+    let timer = null;
+
+    const poll = async () => {
+      if (stopped) return;
+      try {
+        const res = await API.pollPhotoMakerSession(sessionToken);
+        if (!stopped && res?.ready && res.dataUrl) {
+          setMobileReceivedCount((n) => n + 1);
+          await ingestPhotoSource(res.dataUrl, 'Mobile Camera Photo');
+        }
+      } catch {
+        // Silent retry on transient network hiccup
+      }
+      if (!stopped) {
+        timer = setTimeout(poll, 2200);
+      }
+    };
+
+    timer = setTimeout(poll, 1600);
+    return () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [qrActive, sessionToken, ingestPhotoSource]);
+
+  // Stop webcam cleanly on unmount
+  const closeWebcam = useCallback(() => {
+    if (webcamStreamRef.current) {
+      webcamStreamRef.current.getTracks().forEach((t) => t.stop());
+      webcamStreamRef.current = null;
+    }
+    setWebcamOpen(false);
+  }, []);
+
+  useEffect(() => () => closeWebcam(), [closeWebcam]);
+
+  const openWebcam = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }
+      });
+      webcamStreamRef.current = stream;
+      setWebcamOpen(true);
+      setTimeout(() => {
+        if (webcamVideoRef.current) {
+          webcamVideoRef.current.srcObject = stream;
+          webcamVideoRef.current.play().catch(() => {});
+        }
+      }, 60);
+    } catch (err) {
+      alert(`Could not access webcam: ${err.message}`);
+    }
+  };
+
+  const captureFromWebcam = () => {
+    const vid = webcamVideoRef.current;
+    if (!vid || !vid.videoWidth) return;
+    const c = document.createElement('canvas');
+    c.width = vid.videoWidth;
+    c.height = vid.videoHeight;
+    c.getContext('2d').drawImage(vid, 0, 0);
+    const dataUrl = c.toDataURL('image/jpeg', 0.94);
+    closeWebcam();
+    ingestPhotoSource(dataUrl, 'Webcam Photo');
+  };
+
+  // Re-render studio processed canvas when source, mask, bg, or enhance sliders change
+  useEffect(() => {
+    if (!sourceCanvas) {
+      setProcessedCanvas(null);
+      return;
+    }
+    const t = setTimeout(() => {
+      const out = renderStudioPhotoCanvas(sourceCanvas, maskFloat, {
+        removeBg,
+        bgColor,
+        studioGradient,
+        maskThreshold,
+        edgeFeather,
+        enhance
+      });
+      setProcessedCanvas(out);
+    }, 35);
+    return () => clearTimeout(t);
+  }, [sourceCanvas, maskFloat, maskVersion, removeBg, bgColor, studioGradient, maskThreshold, edgeFeather, enhance]);
+
+  // Re-render cropped photo when processed canvas or crop parameters change
+  useEffect(() => {
+    if (!processedCanvas) {
+      croppedCanvasRef.current = null;
+      setCroppedPreviewUrl('');
+      return;
+    }
+    const cropped = renderCroppedPhotoCanvas(
+      processedCanvas,
+      { zoom, panX, panY, rotationDeg, flipX },
+      sizeConfig,
+      bgColor
+    );
+    croppedCanvasRef.current = cropped;
+    setCroppedPreviewUrl(cropped.toDataURL(bgColor === 'transparent' ? 'image/png' : 'image/jpeg', 0.95));
+  }, [processedCanvas, zoom, panX, panY, rotationDeg, flipX, sizeConfig, bgColor]);
+
+  // Keep copyCount clamped within sheet capacity when paper/photo size changes
+  useEffect(() => {
+    setCopyCount((prev) => Math.max(1, Math.min(prev, sheetGrid.maxCopies)));
+  }, [sheetGrid.maxCopies]);
+
+  // Re-render 300 DPI multi-copy print sheet
+  useEffect(() => {
+    if (!croppedCanvasRef.current || !croppedPreviewUrl) {
+      sheetCanvasRef.current = null;
+      setSheetPreviewUrl('');
+      return;
+    }
+    const { canvas } = buildPhotoPrintSheetCanvas(croppedCanvasRef.current, {
+      paperPresetId,
+      photoWidthMm: sizeConfig.widthMm,
+      photoHeightMm: sizeConfig.heightMm,
+      copyCount,
+      marginMm,
+      gapMm,
+      alignX,
+      alignY,
+      showBorder,
+      borderColor,
+      borderPx,
+      showCutGuides
+    });
+    sheetCanvasRef.current = canvas;
+    setSheetPreviewUrl(canvas.toDataURL('image/jpeg', 0.92));
+  }, [
+    croppedPreviewUrl,
+    paperPresetId,
+    sizeConfig.widthMm,
+    sizeConfig.heightMm,
+    copyCount,
+    marginMm,
+    gapMm,
+    alignX,
+    alignY,
+    showBorder,
+    borderColor,
+    borderPx,
+    showCutGuides
+  ]);
+
+  // Manual Mask Refine Brush stroke mapper (converts viewport pointer coords -> source image mask coords)
+  const applyBrushAtPointer = (clientX, clientY) => {
+    if (!sourceCanvas || !maskFloat || !cropStageRef.current) return;
+    const rect = cropStageRef.current.getBoundingClientRect();
+    const vx = (clientX - rect.left) / rect.width;
+    const vy = (clientY - rect.top) / rect.height;
+
+    const { widthPx, heightPx } = sizeConfig;
+    const baseScale = Math.max(widthPx / sourceCanvas.width, heightPx / sourceCanvas.height);
+    const drawW = sourceCanvas.width * baseScale * zoom;
+    const drawH = sourceCanvas.height * baseScale * zoom;
+
+    // Inverse transform from cropped canvas space -> source canvas space
+    let dx = (vx - 0.5 - panX) * widthPx;
+    let dy = (vy - 0.5 - panY) * heightPx;
+    if (rotationDeg) {
+      const rad = (-rotationDeg * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const rx = dx * cos - dy * sin;
+      const ry = dx * sin + dy * cos;
+      dx = rx;
+      dy = ry;
+    }
+    if (flipX) dx = -dx;
+
+    const sx = Math.round(((dx + drawW / 2) / drawW) * sourceCanvas.width);
+    const sy = Math.round(((dy + drawH / 2) / drawH) * sourceCanvas.height);
+    const radiusSrc = Math.max(4, Math.round((brushSize / rect.width) * (widthPx / (baseScale * zoom))));
+    const val = brushMode === 'erase' ? 0.0 : 1.0;
+
+    const W = sourceCanvas.width;
+    const H = sourceCanvas.height;
+    const r2 = radiusSrc * radiusSrc;
+    const y0 = Math.max(0, sy - radiusSrc);
+    const y1 = Math.min(H - 1, sy + radiusSrc);
+    const x0 = Math.max(0, sx - radiusSrc);
+    const x1 = Math.min(W - 1, sx + radiusSrc);
+    for (let y = y0; y <= y1; y++) {
+      const row = y * W;
+      const ddy = y - sy;
+      for (let x = x0; x <= x1; x++) {
+        const ddx = x - sx;
+        if (ddx * ddx + ddy * ddy <= r2) {
+          maskFloat[row + x] = val;
+        }
+      }
+    }
+    setMaskVersion((v) => v + 1);
+  };
+
+  const handleStagePointerDown = (e) => {
+    if (!sourceCanvas) return;
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    if (brushMode === 'erase' || brushMode === 'restore') {
+      dragStateRef.current = { mode: 'brush' };
+      applyBrushAtPointer(e.clientX, e.clientY);
+    } else {
+      dragStateRef.current = {
+        mode: 'pan',
+        startX: e.clientX,
+        startY: e.clientY,
+        initPanX: panX,
+        initPanY: panY
+      };
+    }
+  };
+
+  const handleStagePointerMove = (e) => {
+    if (!dragStateRef.current || !cropStageRef.current) return;
+    if (dragStateRef.current.mode === 'brush') {
+      applyBrushAtPointer(e.clientX, e.clientY);
+      return;
+    }
+    const rect = cropStageRef.current.getBoundingClientRect();
+    const dx = (e.clientX - dragStateRef.current.startX) / rect.width;
+    const dy = (e.clientY - dragStateRef.current.startY) / rect.height;
+    setPanX(Math.max(-1, Math.min(1, dragStateRef.current.initPanX + dx)));
+    setPanY(Math.max(-1, Math.min(1, dragStateRef.current.initPanY + dy)));
+  };
+
+  const handleStagePointerUp = () => {
+    dragStateRef.current = null;
+  };
+
+  const handleStageWheel = (e) => {
+    if (!sourceCanvas) return;
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.08 : -0.08;
+    setZoom((z) => Number(Math.max(0.5, Math.min(3.0, z + delta)).toFixed(2)));
+  };
+
+  // ---- Downloads & Printing ----
+  const downloadBlob = (blob, filename) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleDownloadSinglePhoto = () => {
+    if (!croppedCanvasRef.current) return;
+    const isPng = bgColor === 'transparent';
+    croppedCanvasRef.current.toBlob(
+      (blob) => {
+        if (blob) {
+          downloadBlob(blob, `Photo_${sizePresetId}_${sizeConfig.widthPx}x${sizeConfig.heightPx}.${isPng ? 'png' : 'jpg'}`);
+          showToast(`Single cropped photo downloaded (${sizeConfig.widthPx}×${sizeConfig.heightPx} px)!`);
+        }
+      },
+      isPng ? 'image/png' : 'image/jpeg',
+      0.95
+    );
+  };
+
+  const handleDownloadSheetPng = () => {
+    if (!sheetCanvasRef.current) return;
+    sheetCanvasRef.current.toBlob((blob) => {
+      if (blob) {
+        downloadBlob(blob, `Photomaker_Sheet_${paperPresetId}_${copyCount}copies_300DPI.png`);
+        showToast('300 DPI Print Sheet PNG downloaded!');
+      }
+    }, 'image/png');
+  };
+
+  const handleDownloadSheetPdf = () => {
+    if (!sheetCanvasRef.current) return;
+    const pdfBlob = buildSheetPdfBlob(sheetCanvasRef.current, sheetGrid.paper.widthMm, sheetGrid.paper.heightMm);
+    downloadBlob(pdfBlob, `Photomaker_Print_${paperPresetId}_${copyCount}copies.pdf`);
+    showToast(`Print-ready PDF downloaded (${sheetGrid.paper.widthMm} × ${sheetGrid.paper.heightMm} mm)!`);
+  };
+
+  const handlePrintSheetNow = () => {
+    if (!sheetPreviewUrl) return;
+    const wMm = sheetGrid.paper.widthMm;
+    const hMm = sheetGrid.paper.heightMm;
+    let styleEl = document.getElementById('pm-dynamic-print-page-style');
+    if (!styleEl) {
+      styleEl = document.createElement('style');
+      styleEl.id = 'pm-dynamic-print-page-style';
+      document.head.appendChild(styleEl);
+    }
+    styleEl.textContent = `
+      @media print {
+        @page { size: ${wMm}mm ${hMm}mm; margin: 0; }
+        html, body, #root, #app-view, .main-body, #view-photomaker {
+          width: ${wMm}mm !important;
+          height: ${(hMm - 0.5).toFixed(1)}mm !important;
+          max-height: ${(hMm - 0.5).toFixed(1)}mm !important;
+        }
+        #pm-sheet-print-root, #pm-sheet-print-root img {
+          width: ${wMm}mm !important;
+          height: ${(hMm - 0.5).toFixed(1)}mm !important;
+          max-width: ${wMm}mm !important;
+          max-height: ${(hMm - 0.5).toFixed(1)}mm !important;
+        }
+      }
+    `;
+    window.print();
+  };
+
+  const handleRefreshQrSession = () => {
+    API.clearPhotoMakerSession(sessionToken).catch(() => {});
+    setSessionToken(createSessionToken());
+    setQrActive(true);
+    showToast('New Mobile QR session generated!');
+  };
+
+  const handleCopyMobileLink = async () => {
+    try {
+      await navigator.clipboard.writeText(mobilePortalUrl);
+      showToast('Mobile upload link copied! Open it on any smartphone.');
+    } catch {
+      alert(mobilePortalUrl);
+    }
+  };
+
+  const handleClearStudio = () => {
+    setSourceCanvas(null);
+    setMaskFloat(null);
+    setOriginalMaskFloat(null);
+    setProcessedCanvas(null);
+    croppedCanvasRef.current = null;
+    sheetCanvasRef.current = null;
+    setCroppedPreviewUrl('');
+    setSheetPreviewUrl('');
+    setBgEngineLabel('');
+    showToast('Photomaker workspace cleared from browser memory!');
+  };
+
+  const updateEnhance = (k, v) => setEnhance((prev) => ({ ...prev, [k]: Number(v) }));
+
+  return (
+    <section id="view-photomaker" className="content-view active">
+      <div className="view-header">
+        <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <h1 style={{ margin: 0 }}>Photomaker Studio (QR Mobile + Auto BG + Print)</h1>
+            <span className="badge badge-success" style={{ fontSize: 12, padding: '4px 10px', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <i className="fa-solid fa-wand-magic-sparkles"></i> AI Background Removal • 300 DPI Studio
+            </span>
+          </div>
+          <p style={{ marginTop: 6 }}>
+            Scan QR from smartphone or upload directly — automatically removes background, applies studio beauty enhancements, crops to exact Passport/Stamp sizes, and prints multi-copy A4 / 4R sheets.
+          </p>
+        </div>
+
+        {sheetPreviewUrl && (
+          <div className="header-actions" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button type="button" className="btn btn-outline text-danger" onClick={handleClearStudio}>
+              <i className="fa-solid fa-broom"></i> Clear
+            </button>
+            <button type="button" className="btn btn-outline" onClick={handleDownloadSinglePhoto}>
+              <i className="fa-solid fa-user-check"></i> Single Photo
+            </button>
+            <button type="button" className="btn btn-primary" onClick={handleDownloadSheetPdf}>
+              <i className="fa-solid fa-file-pdf"></i> Print PDF
+            </button>
+            <button type="button" className="btn btn-primary" style={{ background: '#1d4ed8' }} onClick={handlePrintSheetNow}>
+              <i className="fa-solid fa-print"></i> Print Sheet Now
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* STAGE 1: MOBILE QR INTEGRATION + DIRECT PC UPLOAD / WEBCAM */}
+      <div className="pm-source-grid">
+        {/* Dynamic Mobile QR Code Card */}
+        <div className="panel">
+          <div className="panel-header">
+            <div className="panel-title-group">
+              <div className="panel-icon-badge badge-emerald">
+                <i className="fa-solid fa-qrcode"></i>
+              </div>
+              <div>
+                <h2>1. Scan QR from Mobile Phone</h2>
+                <span className="panel-subtitle">Snap customer photo with phone camera — appears here automatically</span>
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button type="button" className="btn btn-sm btn-outline" onClick={handleCopyMobileLink} title="Copy mobile portal link">
+                <i className="fa-regular fa-copy"></i> Link
+              </button>
+              <button type="button" className="btn btn-sm btn-outline" onClick={handleRefreshQrSession} title="Generate fresh QR session">
+                <i className="fa-solid fa-rotate"></i>
+              </button>
+            </div>
+          </div>
+
+          <div className="panel-body">
+            <div className="pm-qr-layout">
+              <div className="pm-qr-box">
+                {qrDataUrl ? (
+                  <img src={qrDataUrl} alt="Scan QR to upload photo from mobile" />
+                ) : (
+                  <div className="spinner"></div>
+                )}
+              </div>
+              <div className="pm-qr-info">
+                <div className="pm-qr-status">
+                  <span className={`pm-pulse-dot ${qrActive ? '' : 'paused'}`}></span>
+                  <strong>{qrActive ? 'Live Listening for Phone Photo...' : 'QR Sync Paused'}</strong>
+                </div>
+                <ol className="pm-qr-steps">
+                  <li>Open smartphone camera or QR scanner</li>
+                  <li>Scan this QR code to open the Mobile Camera Portal</li>
+                  <li>Snap or pick a photo and tap <strong>Send Photo to Computer</strong></li>
+                </ol>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 8 }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${qrActive ? 'btn-outline' : 'btn-primary'}`}
+                    onClick={() => setQrActive((v) => !v)}
+                  >
+                    <i className={`fa-solid ${qrActive ? 'fa-pause' : 'fa-play'}`}></i> {qrActive ? 'Pause Sync' : 'Resume Sync'}
+                  </button>
+                  {mobileReceivedCount > 0 && (
+                    <span className="badge badge-success">
+                      <i className="fa-solid fa-mobile-screen"></i> {mobileReceivedCount} Received
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Direct PC Upload & Webcam Card */}
+        <div className="panel">
+          <div className="panel-header">
+            <div className="panel-title-group">
+              <div className="panel-icon-badge badge-indigo">
+                <i className="fa-solid fa-camera-retro"></i>
+              </div>
+              <div>
+                <h2>Or Upload From PC / Webcam</h2>
+                <span className="panel-subtitle">Drop any customer photo — auto removes background in seconds</span>
+              </div>
+            </div>
+            {bgEngineLabel && (
+              <span className="badge badge-success">
+                <i className="fa-solid fa-check"></i> {bgEngineLabel}
+              </span>
+            )}
+          </div>
+
+          <div className="panel-body">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                if (e.target.files?.[0]) ingestPhotoSource(e.target.files[0], e.target.files[0].name);
+                e.target.value = '';
+              }}
+            />
+
+            {webcamOpen ? (
+              <div className="pm-webcam-box">
+                <video ref={webcamVideoRef} autoPlay playsInline muted className="pm-webcam-video" />
+                <div style={{ display: 'flex', gap: 8, justifyContent: 'center', marginTop: 10 }}>
+                  <button type="button" className="btn btn-primary" onClick={captureFromWebcam}>
+                    <i className="fa-solid fa-camera"></i> Capture Studio Photo
+                  </button>
+                  <button type="button" className="btn btn-outline" onClick={closeWebcam}>
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div
+                className={`drop-zone pm-drop-zone ${dragOver ? 'dragover' : ''}`}
+                onClick={() => fileInputRef.current?.click()}
+                onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragOver(false);
+                  if (e.dataTransfer.files?.[0]) ingestPhotoSource(e.dataTransfer.files[0], e.dataTransfer.files[0].name);
+                }}
+              >
+                {processingMsg ? (
+                  <div className="parse-status-box" style={{ margin: 0 }}>
+                    <div className="spinner"></div>
+                    <div>{processingMsg}</div>
+                  </div>
+                ) : (
+                  <>
+                    <i className="fa-solid fa-cloud-arrow-up drop-icon" style={{ fontSize: 32 }}></i>
+                    <div className="drop-text">
+                      <strong>{sourceCanvas ? 'Replace Customer Photo' : 'Click or Drop Customer Photo Here'}</strong>
+                      <span>Supports JPG, PNG, WebP • Instant automatic background cutout</span>
+                    </div>
+                    <div className="nid-upload-actions" onClick={(e) => e.stopPropagation()}>
+                      <button type="button" className="btn btn-sm btn-primary" onClick={() => fileInputRef.current?.click()}>
+                        <i className="fa-solid fa-image"></i> Choose Photo
+                      </button>
+                      <button type="button" className="btn btn-sm btn-outline" onClick={openWebcam}>
+                        <i className="fa-solid fa-video"></i> Use PC Webcam
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* STAGE 2: STUDIO EDITOR (BACKGROUND REMOVAL + BEAUTY ENHANCEMENTS + CROP & FRAME) */}
+      {sourceCanvas && (
+        <div className="panel" style={{ marginTop: 20 }}>
+          <div className="panel-header">
+            <div className="panel-title-group">
+              <div className="panel-icon-badge badge-emerald">
+                <i className="fa-solid fa-sliders"></i>
+              </div>
+              <div>
+                <h2>2. Background Removal, Beauty Enhance &amp; Crop Studio</h2>
+                <span className="panel-subtitle">
+                  Output: <strong>{sizeConfig.widthMm} × {sizeConfig.heightMm} mm</strong> ({sizeConfig.widthPx} × {sizeConfig.heightPx} px @ 300 DPI)
+                </span>
+              </div>
+            </div>
+
+            <div className="pm-tab-pills">
+              <button
+                type="button"
+                className={`btn btn-sm ${activeToolTab === 'bg' ? 'btn-primary' : 'btn-outline'}`}
+                onClick={() => setActiveToolTab('bg')}
+              >
+                <i className="fa-solid fa-fill-drip"></i> Background
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${activeToolTab === 'enhance' ? 'btn-primary' : 'btn-outline'}`}
+                onClick={() => setActiveToolTab('enhance')}
+              >
+                <i className="fa-solid fa-wand-magic-sparkles"></i> Beauty &amp; Light
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${activeToolTab === 'crop' ? 'btn-primary' : 'btn-outline'}`}
+                onClick={() => setActiveToolTab('crop')}
+              >
+                <i className="fa-solid fa-crop-simple"></i> Size &amp; Frame
+              </button>
+            </div>
+          </div>
+
+          <div className="panel-body">
+            <div className="pm-editor-grid">
+              {/* Left: Interactive Crop, Frame & Brush Refine Viewport */}
+              <div className="pm-stage-column">
+                <div className="pm-stage-mode-bar">
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${brushMode === 'pan' ? 'btn-primary' : 'btn-outline'}`}
+                    onClick={() => setBrushMode('pan')}
+                    title="Drag to position photo inside crop frame"
+                  >
+                    <i className="fa-solid fa-up-down-left-right"></i> Move / Crop
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${brushMode === 'erase' ? 'btn-primary' : 'btn-outline'}`}
+                    onClick={() => setBrushMode('erase')}
+                    disabled={!removeBg || !maskFloat}
+                    title="Brush over stray background spots to erase them"
+                  >
+                    <i className="fa-solid fa-eraser"></i> Erase BG
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${brushMode === 'restore' ? 'btn-primary' : 'btn-outline'}`}
+                    onClick={() => setBrushMode('restore')}
+                    disabled={!removeBg || !maskFloat}
+                    title="Brush over missing hair/ear/shirt to restore subject"
+                  >
+                    <i className="fa-solid fa-paintbrush"></i> Restore Subject
+                  </button>
+                  <label className="nid-checkbox-chip" style={{ marginLeft: 'auto' }}>
+                    <input type="checkbox" checked={showFaceGuide} onChange={(e) => setShowFaceGuide(e.target.checked)} />
+                    <span>Passport Guide</span>
+                  </label>
+                </div>
+
+                {(brushMode === 'erase' || brushMode === 'restore') && (
+                  <div className="pm-brush-bar">
+                    <span>Brush Size: <strong>{brushSize}px</strong></span>
+                    <input type="range" min={8} max={64} value={brushSize} onChange={(e) => setBrushSize(Number(e.target.value))} />
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline"
+                      onClick={() => {
+                        if (originalMaskFloat) {
+                          setMaskFloat(new Float32Array(originalMaskFloat));
+                          setMaskVersion((v) => v + 1);
+                          showToast('AI cutout mask restored!');
+                        }
+                      }}
+                    >
+                      Reset Mask
+                    </button>
+                  </div>
+                )}
+
+                <div className="pm-crop-stage-wrap">
+                  <div
+                    ref={cropStageRef}
+                    className={`pm-crop-viewport ${brushMode === 'pan' ? 'cursor-grab' : 'cursor-crosshair'}`}
+                    style={{ aspectRatio: `${sizeConfig.widthMm} / ${sizeConfig.heightMm}` }}
+                    onPointerDown={handleStagePointerDown}
+                    onPointerMove={handleStagePointerMove}
+                    onPointerUp={handleStagePointerUp}
+                    onPointerCancel={handleStagePointerUp}
+                    onWheel={handleStageWheel}
+                  >
+                    {croppedPreviewUrl && (
+                      <img src={croppedPreviewUrl} alt="Cropped Studio Photo" draggable={false} className="pm-crop-img" />
+                    )}
+
+                    {/* Subtle Passport Head & Eye Alignment Guide */}
+                    {showFaceGuide && (
+                      <svg viewBox="0 0 100 125" preserveAspectRatio="none" className="pm-face-guide-svg">
+                        <ellipse cx="50" cy="48" rx="25" ry="31" fill="none" stroke="rgba(255,255,255,0.8)" strokeWidth="0.7" strokeDasharray="3 2" />
+                        <line x1="12" y1="44" x2="88" y2="44" stroke="rgba(16,185,129,0.85)" strokeWidth="0.6" strokeDasharray="2 2" />
+                        <line x1="50" y1="8" x2="50" y2="118" stroke="rgba(255,255,255,0.45)" strokeWidth="0.5" strokeDasharray="2 3" />
+                        <path d="M 10 112 Q 50 86 90 112" fill="none" stroke="rgba(255,255,255,0.65)" strokeWidth="0.7" strokeDasharray="3 2" />
+                      </svg>
+                    )}
+                  </div>
+                </div>
+
+                <div className="pm-quick-crop-bar">
+                  <label className="pm-inline-slider">
+                    <span><i className="fa-solid fa-magnifying-glass-plus"></i> Zoom ({Math.round(zoom * 100)}%)</span>
+                    <input type="range" min={0.6} max={2.8} step={0.02} value={zoom} onChange={(e) => setZoom(Number(e.target.value))} />
+                  </label>
+                  <button type="button" className="btn btn-sm btn-outline" onClick={() => setFlipX((v) => !v)} title="Flip horizontally">
+                    <i className="fa-solid fa-left-right"></i> Flip
+                  </button>
+                  <button type="button" className="btn btn-sm btn-outline" onClick={() => setRotationDeg((r) => (r + 90) % 360)} title="Rotate 90°">
+                    <i className="fa-solid fa-rotate-right"></i> 90°
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-outline"
+                    onClick={() => { setZoom(1.0); setPanX(0); setPanY(0); setRotationDeg(0); setFlipX(false); }}
+                  >
+                    Center
+                  </button>
+                </div>
+              </div>
+
+              {/* Right: Tabbed Studio Controls */}
+              <div className="pm-controls-column">
+                {activeToolTab === 'bg' && (
+                  <div className="pm-control-card">
+                    <div className="pm-control-row-between">
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, cursor: 'pointer' }}>
+                        <input type="checkbox" checked={removeBg} onChange={(e) => setRemoveBg(e.target.checked)} />
+                        <span>Auto Remove Background</span>
+                      </label>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+                        <input type="checkbox" checked={studioGradient} onChange={(e) => setStudioGradient(e.target.checked)} disabled={!removeBg || bgColor === 'transparent'} />
+                        <span>Studio Glow</span>
+                      </label>
+                    </div>
+
+                    <div style={{ marginTop: 14 }}>
+                      <label className="pm-field-label">Background Color Presets</label>
+                      <div className="pm-swatch-grid">
+                        {BG_COLOR_PRESETS.map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            className={`pm-swatch-btn ${bgColor === preset.color ? 'active' : ''}`}
+                            onClick={() => { setRemoveBg(true); setBgColor(preset.color); }}
+                            title={preset.label}
+                          >
+                            <span
+                              className={`pm-swatch-dot ${preset.color === 'transparent' ? 'checker' : ''}`}
+                              style={preset.color !== 'transparent' ? { background: preset.color } : undefined}
+                            ></span>
+                            <span>{preset.label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="pm-custom-color-row">
+                      <label className="pm-field-label" style={{ margin: 0 }}>Custom Studio Color:</label>
+                      <input
+                        type="color"
+                        value={bgColor === 'transparent' ? '#2574C7' : bgColor}
+                        onChange={(e) => { setRemoveBg(true); setBgColor(e.target.value); }}
+                        className="pm-color-picker"
+                      />
+                      <code className="code-pill">{bgColor}</code>
+                    </div>
+
+                    <div className="pm-slider-group">
+                      <label>
+                        <span>Cutout Tightness (Edge Threshold)</span>
+                        <strong>{Math.round(maskThreshold * 100)}%</strong>
+                      </label>
+                      <input type="range" min={0.2} max={0.8} step={0.02} value={maskThreshold} onChange={(e) => setMaskThreshold(Number(e.target.value))} disabled={!removeBg} />
+                    </div>
+
+                    <div className="pm-slider-group">
+                      <label>
+                        <span>Hair / Shoulder Edge Feather</span>
+                        <strong>{edgeFeather} px</strong>
+                      </label>
+                      <input type="range" min={0} max={5} step={1} value={edgeFeather} onChange={(e) => setEdgeFeather(Number(e.target.value))} disabled={!removeBg} />
+                    </div>
+                  </div>
+                )}
+
+                {activeToolTab === 'enhance' && (
+                  <div className="pm-control-card">
+                    <div style={{ display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        onClick={() => { setEnhance({ ...AUTO_STUDIO_ENHANCE }); showToast('Auto Studio Beauty Enhancement applied!'); }}
+                      >
+                        <i className="fa-solid fa-wand-magic-sparkles"></i> Auto Studio Beauty
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-outline"
+                        onClick={() => setEnhance({ brightness: 0, contrast: 0, saturation: 0, warmth: 0, skinSmooth: 0, sharpness: 0 })}
+                      >
+                        Reset All
+                      </button>
+                    </div>
+
+                    {[
+                      { key: 'brightness', label: 'Brightness', min: -40, max: 40 },
+                      { key: 'contrast', label: 'Contrast', min: -40, max: 40 },
+                      { key: 'saturation', label: 'Color Vibrance / Saturation', min: -40, max: 40 },
+                      { key: 'warmth', label: 'Skin Warmth', min: -30, max: 30 },
+                      { key: 'skinSmooth', label: 'Beauty Skin Smoothing', min: 0, max: 100 },
+                      { key: 'sharpness', label: 'Studio Sharpness', min: 0, max: 100 }
+                    ].map((s) => (
+                      <div key={s.key} className="pm-slider-group">
+                        <label>
+                          <span>{s.label}</span>
+                          <strong>{enhance[s.key] > 0 && s.min < 0 ? `+${enhance[s.key]}` : enhance[s.key]}</strong>
+                        </label>
+                        <input
+                          type="range"
+                          min={s.min}
+                          max={s.max}
+                          value={enhance[s.key]}
+                          onChange={(e) => updateEnhance(s.key, e.target.value)}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {activeToolTab === 'crop' && (
+                  <div className="pm-control-card">
+                    <label className="pm-field-label">Standard Photo Size Templates</label>
+                    <div className="pm-size-grid">
+                      {PHOTO_SIZE_PRESETS.map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          className={`pm-size-card ${sizePresetId === p.id ? 'active' : ''}`}
+                          onClick={() => setSizePresetId(p.id)}
+                        >
+                          <strong>{p.label}</strong>
+                          <span>{p.desc}</span>
+                        </button>
+                      ))}
+                    </div>
+
+                    {sizePresetId === 'custom' && (
+                      <div className="form-row" style={{ marginTop: 12 }}>
+                        <div className="form-group flex-1">
+                          <label>Width (mm)</label>
+                          <input type="number" className="form-control" min={10} max={200} value={customWidthMm} onChange={(e) => setCustomWidthMm(Number(e.target.value))} />
+                        </div>
+                        <div className="form-group flex-1">
+                          <label>Height (mm)</label>
+                          <input type="number" className="form-control" min={10} max={250} value={customHeightMm} onChange={(e) => setCustomHeightMm(Number(e.target.value))} />
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="pm-slider-group" style={{ marginTop: 14 }}>
+                      <label>
+                        <span>Fine Straighten / Tilt</span>
+                        <strong>{rotationDeg}°</strong>
+                      </label>
+                      <input type="range" min={-15} max={15} step={0.5} value={rotationDeg > 180 ? rotationDeg - 360 : rotationDeg} onChange={(e) => setRotationDeg(Number(e.target.value))} />
+                    </div>
+
+                    <div style={{ marginTop: 14 }}>
+                      <button type="button" className="btn btn-primary btn-block" onClick={handleDownloadSinglePhoto}>
+                        <i className="fa-solid fa-download"></i> Download Single Cropped Photo ({sizeConfig.widthPx} × {sizeConfig.heightPx} px)
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* STAGE 3: MULTI-COPY PRINT SHEET PREVIEW */}
+      <div className="panel" style={{ marginTop: 20 }}>
+        <div className="panel-header">
+          <div className="panel-title-group">
+            <div className="panel-icon-badge"><i className="fa-solid fa-print"></i></div>
+            <div>
+              <h2>3. Print Preview &amp; Multi-Copy Sheet Layout</h2>
+              <span className="panel-subtitle">
+                Paper: <strong>{sheetGrid.paper.label}</strong> • Photo: <strong>{sizeConfig.widthMm} × {sizeConfig.heightMm} mm</strong> • Capacity: <strong>{copyCount} / {sheetGrid.maxCopies} copies</strong> ({sheetGrid.cols} cols × {sheetGrid.rows} rows)
+              </span>
+            </div>
+          </div>
+
+          {sheetPreviewUrl && (
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button type="button" className="btn btn-sm btn-outline" onClick={handleDownloadSheetPng}>
+                <i className="fa-solid fa-file-image"></i> Sheet PNG
+              </button>
+              <button type="button" className="btn btn-sm btn-primary" onClick={handleDownloadSheetPdf}>
+                <i className="fa-solid fa-file-pdf"></i> Download PDF
+              </button>
+              <button type="button" className="btn btn-sm btn-primary" style={{ background: '#1d4ed8' }} onClick={handlePrintSheetNow}>
+                <i className="fa-solid fa-print"></i> Print Now
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="panel-body">
+          {/* Print Layout Controls Toolbar */}
+          <div className="pm-print-toolbar">
+            <label className="nid-control-chip">
+              <span>Paper:</span>
+              <select className="form-control" style={{ padding: '4px 8px', width: 'auto' }} value={paperPresetId} onChange={(e) => setPaperPresetId(e.target.value)}>
+                {PAPER_PRESETS.map((p) => (
+                  <option key={p.id} value={p.id}>{p.label}</option>
+                ))}
+              </select>
+            </label>
+
+            <div className="nid-control-chip">
+              <span>Copies:</span>
+              <input
+                type="number"
+                className="form-control"
+                style={{ padding: '4px 8px', width: 64 }}
+                min={1}
+                max={sheetGrid.maxCopies}
+                value={copyCount}
+                onChange={(e) => setCopyCount(Math.max(1, Math.min(sheetGrid.maxCopies, Number(e.target.value) || 1)))}
+              />
+              {[4, 6, 8, 12, 16].filter((n) => n <= sheetGrid.maxCopies).map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  className={`btn btn-sm ${copyCount === n ? 'btn-primary' : 'btn-outline'}`}
+                  style={{ padding: '2px 7px' }}
+                  onClick={() => setCopyCount(n)}
+                >
+                  {n}
+                </button>
+              ))}
+              <button
+                type="button"
+                className={`btn btn-sm ${copyCount === sheetGrid.maxCopies ? 'btn-primary' : 'btn-outline'}`}
+                style={{ padding: '2px 7px' }}
+                onClick={() => setCopyCount(sheetGrid.maxCopies)}
+                title="Fill entire sheet"
+              >
+                Max ({sheetGrid.maxCopies})
+              </button>
+            </div>
+
+            <label className="nid-control-chip">
+              <span>Align:</span>
+              <select className="form-control" style={{ padding: '4px 8px', width: 'auto' }} value={alignX} onChange={(e) => setAlignX(e.target.value)}>
+                <option value="left">Left</option>
+                <option value="center">Center</option>
+                <option value="right">Right</option>
+              </select>
+              <select className="form-control" style={{ padding: '4px 8px', width: 'auto' }} value={alignY} onChange={(e) => setAlignY(e.target.value)}>
+                <option value="top">Top</option>
+                <option value="center">Middle</option>
+              </select>
+            </label>
+
+            <label className="nid-control-chip">
+              <span>Gap:</span>
+              <select className="form-control" style={{ padding: '4px 8px', width: 'auto' }} value={gapMm} onChange={(e) => setGapMm(Number(e.target.value))}>
+                <option value={0}>0 mm (Flush)</option>
+                <option value={2}>2 mm</option>
+                <option value={4}>4 mm (Standard)</option>
+                <option value={6}>6 mm</option>
+                <option value={8}>8 mm</option>
+              </select>
+            </label>
+
+            <label className="nid-control-chip">
+              <span>Margin:</span>
+              <select className="form-control" style={{ padding: '4px 8px', width: 'auto' }} value={marginMm} onChange={(e) => setMarginMm(Number(e.target.value))}>
+                <option value={4}>4 mm</option>
+                <option value={6}>6 mm</option>
+                <option value={8}>8 mm</option>
+                <option value={12}>12 mm</option>
+              </select>
+            </label>
+
+            <label
+              className="nid-checkbox-chip"
+              style={{
+                background: showBorder ? '#0f172a' : '#f1f5f9',
+                color: showBorder ? '#ffffff' : '#334155',
+                borderColor: showBorder ? '#0f172a' : '#cbd5e1'
+              }}
+            >
+              <input type="checkbox" checked={showBorder} onChange={(e) => setShowBorder(e.target.checked)} />
+              <span>Border: {showBorder ? 'ON' : 'OFF'}</span>
+            </label>
+
+            {showBorder && (
+              <label className="nid-control-chip">
+                <input type="color" value={borderColor} onChange={(e) => setBorderColor(e.target.value)} style={{ width: 22, height: 22, border: 'none', padding: 0, cursor: 'pointer' }} />
+                <select className="form-control" style={{ padding: '2px 6px', width: 'auto' }} value={borderPx} onChange={(e) => setBorderPx(Number(e.target.value))}>
+                  <option value={1}>1px</option>
+                  <option value={2}>2px</option>
+                  <option value={3}>3px</option>
+                  <option value={4}>4px</option>
+                </select>
+              </label>
+            )}
+
+            <label className="nid-checkbox-chip">
+              <input type="checkbox" checked={showCutGuides} onChange={(e) => setShowCutGuides(e.target.checked)} />
+              <span>Cut Guides</span>
+            </label>
+          </div>
+
+          {!sheetPreviewUrl ? (
+            <div className="nid-a4-empty" style={{ marginTop: 16 }}>
+              <i className="fa-solid fa-images" style={{ fontSize: 34, color: '#94a3b8', marginBottom: 8 }}></i>
+              <strong>Scan QR from your phone or upload a photo above to build your Print Sheet</strong>
+              <span className="text-muted">Automatically arranges {copyCount} crisp 300 DPI copies onto {sheetGrid.paper.label} ready for printing.</span>
+            </div>
+          ) : (
+            <div className="nid-a4-stage" style={{ marginTop: 16 }}>
+              <div
+                className="nid-a4-sheet-frame"
+                style={{
+                  maxWidth: sheetGrid.paper.widthMm > sheetGrid.paper.heightMm ? 720 : 540,
+                  aspectRatio: `${sheetGrid.paper.widthMm} / ${sheetGrid.paper.heightMm}`
+                }}
+              >
+                <img src={sheetPreviewUrl} alt="Print-Ready Multi-Copy Photo Sheet" className="nid-a4-preview-img" />
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Dedicated clean 1-page printable container shown ONLY during window.print() */}
+      {sheetPreviewUrl && (
+        <div id="pm-sheet-print-root">
+          <img src={sheetPreviewUrl} alt="Photomaker Print Sheet" />
+        </div>
+      )}
+    </section>
+  );
+}
