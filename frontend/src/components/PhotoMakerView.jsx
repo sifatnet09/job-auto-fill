@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import QRCode from 'qrcode';
 import { API } from '../services/api.js';
+import JoinPhotoPanel from './JoinPhotoPanel.jsx';
 import {
   PHOTO_SIZE_PRESETS,
   BG_COLOR_PRESETS,
@@ -29,6 +30,10 @@ function createSessionToken() {
 }
 
 export default function PhotoMakerView({ showToast }) {
+  // ---- 0. Studio Mode: Single Photo (1.5 × 1.9 in) vs Join Photo (1.9 × 1.5 in, 2 Photos in 1 Frame) ----
+  const [studioMode, setStudioMode] = useState('single'); // 'single' | 'join'
+  const [jointCanvas, setJointCanvas] = useState(null);
+
   // ---- 1. Mobile QR Session State ----
   const [sessionToken, setSessionToken] = useState(() => createSessionToken());
   const [qrDataUrl, setQrDataUrl] = useState('');
@@ -149,14 +154,27 @@ export default function PhotoMakerView({ showToast }) {
   }, [sessionToken]);
 
   const sizeConfig = useMemo(
-    () => getCropOutputDimensions(sizePresetId, customWidthMm, customHeightMm),
-    [sizePresetId, customWidthMm, customHeightMm]
+    () =>
+      studioMode === 'join'
+        ? getCropOutputDimensions('bd_joint', 48.26, 38.1)
+        : getCropOutputDimensions(sizePresetId, customWidthMm, customHeightMm),
+    [studioMode, sizePresetId, customWidthMm, customHeightMm]
   );
 
   const sheetGrid = useMemo(
     () => calculateSheetGrid(paperPresetId, sizeConfig.widthMm, sizeConfig.heightMm, marginMm, gapMm, sheetPhotoRotate, colsPerRow),
     [paperPresetId, sizeConfig.widthMm, sizeConfig.heightMm, marginMm, gapMm, sheetPhotoRotate, colsPerRow]
   );
+
+  const handleSwitchStudioMode = (nextMode) => {
+    setStudioMode(nextMode);
+    if (nextMode === 'join') {
+      setSheetPhotoRotate(0);
+      setCopyCount(4);
+    } else {
+      setCopyCount(5);
+    }
+  };
 
   // Generate QR code locally via canvas
   useEffect(() => {
@@ -533,12 +551,14 @@ export default function PhotoMakerView({ showToast }) {
     }
 
     setMultiRowStats(null);
-    if (!croppedCanvasRef.current || !croppedPreviewUrl) {
+    const activeCanvas = studioMode === 'join' ? jointCanvas : croppedCanvasRef.current;
+    const hasPreview = studioMode === 'join' ? Boolean(jointCanvas) : Boolean(croppedCanvasRef.current && croppedPreviewUrl);
+    if (!activeCanvas || !hasPreview) {
       sheetCanvasRef.current = null;
       setSheetPreviewUrl('');
       return;
     }
-    const { canvas } = buildPhotoPrintSheetCanvas(croppedCanvasRef.current, {
+    const { canvas } = buildPhotoPrintSheetCanvas(activeCanvas, {
       paperPresetId,
       photoWidthMm: sizeConfig.widthMm,
       photoHeightMm: sizeConfig.heightMm,
@@ -557,6 +577,8 @@ export default function PhotoMakerView({ showToast }) {
     sheetCanvasRef.current = canvas;
     setSheetPreviewUrl(canvas.toDataURL('image/jpeg', 0.92));
   }, [
+    studioMode,
+    jointCanvas,
     sheetRows,
     croppedPreviewUrl,
     paperPresetId,
@@ -585,7 +607,7 @@ export default function PhotoMakerView({ showToast }) {
   };
 
   const handleAddCurrentPhotoToSheet = (presetCopies = null, presetRotateDeg = null) => {
-    const fresh = ensureFreshCroppedCanvas() || croppedCanvasRef.current;
+    const fresh = studioMode === 'join' ? jointCanvas : (ensureFreshCroppedCanvas() || croppedCanvasRef.current);
     if (!fresh) {
       showToast('Upload or scan a photo first before adding to the A4 sheet!', 'error');
       return;
@@ -596,7 +618,7 @@ export default function PhotoMakerView({ showToast }) {
     const rotateDeg = presetRotateDeg != null ? presetRotateDeg : sheetPhotoRotate;
     const newRow = {
       id: `row_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      label: `Photo #${sheetRows.length + 1}`,
+      label: studioMode === 'join' ? `Joint #${sheetRows.length + 1}` : `Photo #${sheetRows.length + 1}`,
       canvas: snap,
       thumbUrl,
       widthMm: sizeConfig.widthMm,
@@ -610,6 +632,35 @@ export default function PhotoMakerView({ showToast }) {
     setSheetRows((prev) => [...prev, newRow]);
     showToast(`Added Row #${sheetRows.length + 1} (${copies} copies, ${rotateDeg}°) to A4 Sheet! Upload next photo for the next row.`);
   };
+
+  const handleAddJointRowToSheet = useCallback(
+    (jointC, copies = 4, rotateDeg = 0, widthMm = 48.26, heightMm = 38.1, widthIn = 1.9, heightIn = 1.5) => {
+      if (!jointC) return;
+      const snap = cloneCanvasSnapshot(jointC);
+      const thumbUrl = snap.toDataURL('image/jpeg', 0.78);
+      setSheetRows((prev) => {
+        const idx = prev.length + 1;
+        return [
+          ...prev,
+          {
+            id: `joint_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            label: `Joint #${idx}`,
+            canvas: snap,
+            thumbUrl,
+            widthMm,
+            heightMm,
+            widthIn,
+            heightIn,
+            copies,
+            rotateDeg,
+            colsPerRow: 0
+          }
+        ];
+      });
+      showToast(`Added Joint Photo (${copies} copies • ${widthIn} × ${heightIn} in) to A4 Sheet!`);
+    },
+    [showToast]
+  );
 
   const handleAddDirectFileRow = async (file) => {
     if (!file) return;
@@ -913,6 +964,39 @@ export default function PhotoMakerView({ showToast }) {
         )}
       </div>
 
+      {/* STUDIO MODE SWITCHER: SINGLE PASSPORT (1.5 × 1.9 in) vs JOIN PHOTO (1.9 × 1.5 in — 2 Photos in 1 Frame) */}
+      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 18 }}>
+        <button
+          type="button"
+          className={`btn ${studioMode === 'single' ? 'btn-primary' : 'btn-outline'}`}
+          style={{ padding: '10px 18px', fontWeight: 700, fontSize: 14 }}
+          onClick={() => handleSwitchStudioMode('single')}
+        >
+          <i className="fa-solid fa-user"></i> Single Photo (1.5 × 1.9 in)
+        </button>
+        <button
+          type="button"
+          className={`btn ${studioMode === 'join' ? 'btn-primary' : 'btn-outline'}`}
+          style={{
+            padding: '10px 18px',
+            fontWeight: 700,
+            fontSize: 14,
+            ...(studioMode === 'join' ? { background: '#059669', borderColor: '#059669' } : { borderColor: '#059669', color: '#047857' })
+          }}
+          onClick={() => handleSwitchStudioMode('join')}
+        >
+          <i className="fa-solid fa-user-group"></i> Join Photo (1.9 × 1.5 in — 2 Photos in 1 Frame)
+        </button>
+      </div>
+
+      {studioMode === 'join' ? (
+        <JoinPhotoPanel
+          onJointCanvasReady={setJointCanvas}
+          onAddJointRowToSheet={handleAddJointRowToSheet}
+          showToast={showToast}
+        />
+      ) : (
+        <>
       {/* STAGE 0: GEMINI AI AUTO-GENERATION MODE BAR (ACTIVE BEFORE & AFTER UPLOAD) */}
       <div className="pm-ai-prompt-bar" style={{ marginBottom: 18 }}>
         <div className="pm-ai-prompt-header">
@@ -1511,6 +1595,8 @@ export default function PhotoMakerView({ showToast }) {
           </div>
         </div>
       )}
+        </>
+      )}
 
       {/* STAGE 3: MULTI-COPY & MULTI-ROW A4 STUDIO PRINT SHEET PREVIEW */}
       <div className="panel" style={{ marginTop: 20 }}>
@@ -1579,31 +1665,57 @@ export default function PhotoMakerView({ showToast }) {
             </div>
 
             <div className="pm-multirow-actions">
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                disabled={!croppedPreviewUrl}
-                onClick={() => handleAddCurrentPhotoToSheet(4, 270)}
-                title="Add current cropped photo as a full A4 line of 4 rotated photos (270°)"
-              >
-                <i className="fa-solid fa-plus"></i> Add Line: 4 Copies (Rotated 270°)
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                style={{ background: '#059669', borderColor: '#059669' }}
-                disabled={!croppedPreviewUrl}
-                onClick={() => handleAddCurrentPhotoToSheet(5, 0)}
-                title="Add current cropped photo as a full A4 line of 5 upright photos (0°)"
-              >
-                <i className="fa-solid fa-plus"></i> Add Line: 5 Copies (Upright 0°)
-              </button>
+              {studioMode === 'join' ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    style={{ background: '#059669', borderColor: '#059669' }}
+                    disabled={!jointCanvas}
+                    onClick={() => handleAddCurrentPhotoToSheet(4, 0)}
+                    title="Add Joint Photo (1.9 × 1.5 in) as 1 full line of 4 copies on A4"
+                  >
+                    <i className="fa-solid fa-plus"></i> Add Joint Line: 4 Copies (1.9 × 1.5 in)
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={!jointCanvas}
+                    onClick={() => handleAddCurrentPhotoToSheet(8, 0)}
+                    title="Add Joint Photo (1.9 × 1.5 in) as 2 lines of 8 copies on A4"
+                  >
+                    <i className="fa-solid fa-plus"></i> Add Joint: 8 Copies (2 Lines)
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={!croppedPreviewUrl}
+                    onClick={() => handleAddCurrentPhotoToSheet(4, 270)}
+                    title="Add current cropped photo as a full A4 line of 4 rotated photos (270°)"
+                  >
+                    <i className="fa-solid fa-plus"></i> Add Line: 4 Copies (Rotated 270°)
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    style={{ background: '#059669', borderColor: '#059669' }}
+                    disabled={!croppedPreviewUrl}
+                    onClick={() => handleAddCurrentPhotoToSheet(5, 0)}
+                    title="Add current cropped photo as a full A4 line of 5 upright photos (0°)"
+                  >
+                    <i className="fa-solid fa-plus"></i> Add Line: 5 Copies (Upright 0°)
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 className="btn btn-sm btn-outline"
-                disabled={!croppedPreviewUrl}
+                disabled={studioMode === 'join' ? !jointCanvas : !croppedPreviewUrl}
                 onClick={() => handleAddCurrentPhotoToSheet(copyCount, sheetPhotoRotate)}
-                title="Add current cropped photo with your custom copy count & rotation"
+                title="Add current photo with your custom copy count & rotation"
               >
                 <i className="fa-solid fa-plus-circle"></i> Add Custom ({copyCount} × {sheetPhotoRotate}°)
               </button>

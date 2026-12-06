@@ -12,6 +12,7 @@ export const PX_PER_MM = DPI / 25.4;
 
 export const PHOTO_SIZE_PRESETS = [
   { id: 'bd_passport', label: 'BD Passport (1.5 × 1.9 in)', widthMm: 38.1, heightMm: 48.26, fixedPx: null, desc: '38.1 × 48.26 mm • Standard Studio Passport' },
+  { id: 'bd_joint', label: 'BD Joint Photo (1.9 × 1.5 in)', widthMm: 48.26, heightMm: 38.1, fixedPx: null, desc: '48.26 × 38.1 mm • 2 Photos in 1 Frame' },
   { id: 'icao_passport', label: 'Intl / E-Passport (35 × 45 mm)', widthMm: 35, heightMm: 45, fixedPx: null, desc: 'ICAO / Schengen / E-Passport' },
   { id: 'us_visa', label: 'US / Visa 2×2" (51 × 51 mm)', widthMm: 51, heightMm: 51, fixedPx: null, desc: 'Square 2×2 inch Visa Photo' },
   { id: 'bd_stamp', label: 'BD Stamp Size (20 × 25 mm)', widthMm: 20, heightMm: 25, fixedPx: null, desc: 'Small Stamp Photo' },
@@ -1693,6 +1694,80 @@ export function buildSheetPdfBlob(sheetCanvas, widthMm, heightMm) {
   pushStr(`trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`);
 
   return new Blob(chunks, { type: 'application/pdf' });
+}
+
+/**
+ * Renders a 300 DPI Joint Studio Photo (2 persons side-by-side in ONE 1.9 × 1.5 in frame = 570 × 450 px):
+ * - When a person has BG Remove ON (transparent cutout), they blend seamlessly on ONE shared studio background (zero center seam!)
+ * - When BG Remove is OFF, each person cleanly fills their respective left/right half of the frame
+ */
+export function renderJointPhotoCanvas(leftCanvas, rightCanvas, options = {}) {
+  const {
+    widthMm = 48.26, // 1.9 in
+    heightMm = 38.1, // 1.5 in
+    bgColor = '#1005F9',
+    studioGradient = false,
+    leftTransparent = false,
+    rightTransparent = false,
+    leftCrop = { zoom: 1.0, panX: 0, panY: 0 },
+    rightCrop = { zoom: 1.0, panX: 0, panY: 0 }
+  } = options;
+
+  const W = Math.round(widthMm * PX_PER_MM); // 570 px
+  const H = Math.round(heightMm * PX_PER_MM); // 450 px
+  const halfW = W / 2;
+
+  const out = document.createElement('canvas');
+  out.width = W;
+  out.height = H;
+  const ctx = out.getContext('2d');
+
+  // 1. Unified studio background
+  if (bgColor && bgColor !== 'transparent') {
+    if (studioGradient && bgColor.toUpperCase() !== '#FFFFFF') {
+      const rgb = hexToRgb(bgColor) || { r: 16, g: 5, b: 249 };
+      const grad = ctx.createRadialGradient(W * 0.5, H * 0.38, H * 0.08, W * 0.5, H * 0.48, W * 0.78);
+      const hi = `rgb(${clamp(Math.round(rgb.r * 1.12), 0, 255)}, ${clamp(Math.round(rgb.g * 1.12), 0, 255)}, ${clamp(Math.round(rgb.b * 1.12), 0, 255)})`;
+      const lo = `rgb(${clamp(Math.round(rgb.r * 0.86), 0, 255)}, ${clamp(Math.round(rgb.g * 0.86), 0, 255)}, ${clamp(Math.round(rgb.b * 0.86), 0, 255)})`;
+      grad.addColorStop(0, hi);
+      grad.addColorStop(1, lo);
+      ctx.fillStyle = grad;
+    } else {
+      ctx.fillStyle = bgColor;
+    }
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  const drawSlot = (src, side, isTransparent, crop) => {
+    if (!src) return;
+    const { zoom = 1.0, panX = 0, panY = 0 } = crop || {};
+    const slotX = side === 'left' ? 0 : halfW;
+    const slotCenterX = slotX + halfW / 2;
+
+    // Cover-fit inside the 0.95 × 1.5 in half-slot
+    const baseScale = Math.max(halfW / src.width, H / src.height);
+    const drawW = src.width * baseScale * zoom;
+    const drawH = src.height * baseScale * zoom;
+
+    ctx.save();
+    if (!isTransparent) {
+      ctx.beginPath();
+      ctx.rect(slotX, 0, halfW, H);
+      ctx.clip();
+    }
+    const cx = slotCenterX + panX * halfW;
+    const cy = H / 2 + panY * H;
+    ctx.drawImage(src, cx - drawW / 2, cy - drawH / 2, drawW, drawH);
+    ctx.restore();
+  };
+
+  drawSlot(leftCanvas, 'left', leftTransparent, leftCrop);
+  drawSlot(rightCanvas, 'right', rightTransparent, rightCrop);
+
+  return out;
 }
 
 /**
