@@ -494,6 +494,7 @@ export default function PhotoMakerView({ showToast }) {
       id: `row_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       label: isStamp ? `Stamp #${sheetRows.length + 1}` : studioMode === 'join' ? `Joint #${sheetRows.length + 1}` : `Photo #${sheetRows.length + 1}`,
       sizeId: overrideSizeId || (studioMode === 'join' ? 'bd_joint' : sizePresetId),
+      origCanvas: snap,
       canvas: snap,
       thumbUrl,
       widthMm: targetCfg.widthMm,
@@ -522,6 +523,8 @@ export default function PhotoMakerView({ showToast }) {
           {
             id: `joint_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
             label: `Joint #${idx}`,
+            sizeId: 'bd_joint',
+            origCanvas: snap,
             canvas: snap,
             thumbUrl,
             widthMm,
@@ -581,6 +584,29 @@ export default function PhotoMakerView({ showToast }) {
 
   const updateSheetRow = (id, patch) => {
     setSheetRows((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
+  };
+
+  const handleChangeRowSize = (id, nextSizeId) => {
+    const nextCfg = getCropOutputDimensions(nextSizeId);
+    setSheetRows((prev) =>
+      prev.map((r) => {
+        if (r.id !== id) return r;
+        const baseSrc = r.origCanvas || r.sourceCanvas || r.canvas;
+        const resized = baseSrc
+          ? renderCroppedPhotoCanvas(baseSrc, { zoom: 1.0, panX: 0, panY: 0, rotationDeg: 0, flipX: false }, nextCfg, r.bgColor || '#FFFFFF')
+          : r.canvas;
+        return {
+          ...r,
+          sizeId: nextSizeId,
+          widthMm: nextCfg.widthMm,
+          heightMm: nextCfg.heightMm,
+          widthIn: nextCfg.widthIn,
+          heightIn: nextCfg.heightIn,
+          canvas: resized,
+          thumbUrl: resized ? resized.toDataURL('image/jpeg', 0.78) : r.thumbUrl
+        };
+      })
+    );
   };
 
   const moveSheetRow = (idx, dir) => {
@@ -1539,6 +1565,20 @@ export default function PhotoMakerView({ showToast }) {
                     <div className="pm-multirow-meta">
                       <strong>{row.label}</strong>
                       <span>{row.widthIn} × {row.heightIn} in</span>
+                    </div>
+
+                    <div className="pm-multirow-ctrl">
+                      <span>Size:</span>
+                      <select
+                        className="form-control"
+                        style={{ padding: '2px 6px', width: 'auto', fontSize: 11.5 }}
+                        value={row.sizeId || 'bd_passport'}
+                        onChange={(e) => handleChangeRowSize(row.id, e.target.value)}
+                      >
+                        {PHOTO_SIZE_PRESETS.filter((p) => p.id !== 'custom').map((p) => (
+                          <option key={p.id} value={p.id}>{p.label}</option>
+                        ))}
+                      </select>
                     </div>
 
                     <div className="pm-multirow-ctrl">

@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import {
+  PHOTO_SIZE_PRESETS,
   AUTO_STUDIO_ENHANCE,
   loadPhotoToCanvas,
   generatePortraitMask,
@@ -10,11 +11,14 @@ import {
 
 const ZERO_ENHANCE = { brightness: 0, contrast: 0, saturation: 0, warmth: 0, skinSmooth: 0, sharpness: 0 };
 
-const QUICK_SIZES = [
-  { id: 'bd_passport', label: 'Passport (1.5×1.9")', widthMm: 38.1, heightMm: 48.26, widthIn: 1.5, heightIn: 1.9 },
-  { id: 'bd_joint', label: 'Joint (1.9×1.5")', widthMm: 48.26, heightMm: 38.1, widthIn: 1.9, heightIn: 1.5 },
-  { id: 'bd_stamp', label: 'Stamp (20×25mm)', widthMm: 20, heightMm: 25, widthIn: 0.79, heightIn: 0.98 }
-];
+const QUICK_SIZES = PHOTO_SIZE_PRESETS.filter((p) => p.id !== 'custom').map((p) => ({
+  id: p.id,
+  label: p.label,
+  widthMm: p.widthMm,
+  heightMm: p.heightMm,
+  widthIn: Number((p.widthMm / 25.4).toFixed(2)),
+  heightIn: Number((p.heightMm / 25.4).toFixed(2))
+}));
 
 const QUICK_BGS = [
   { label: 'BD Blue', color: '#1005F9' },
@@ -385,13 +389,47 @@ export default function MultiPersonA4Panel({
                       ))}
                     </div>
 
-                    {/* Rotate & Size */}
+                    {/* Photo Size for this person's line */}
+                    <div className="pm-mp-row">
+                      <span>Photo Size:</span>
+                      <select
+                        className="form-control"
+                        style={{ padding: '2px 6px', flex: 1, minWidth: 145, fontSize: 11.5 }}
+                        value={row.sizeId || 'bd_passport'}
+                        onChange={(e) => {
+                          const s = QUICK_SIZES.find((q) => q.id === e.target.value) || QUICK_SIZES[0];
+                          const baseSrc = row.sourceCanvas || row.origCanvas || row.canvas;
+                          const nextCfg = getCropOutputDimensions(s.id, s.widthMm, s.heightMm);
+                          const rebuilt = row.sourceCanvas
+                            ? rebuildPersonCanvas({ ...row, sizeId: s.id, widthMm: s.widthMm, heightMm: s.heightMm })
+                            : baseSrc
+                              ? renderCroppedPhotoCanvas(baseSrc, { zoom: 1.0, panX: 0, panY: 0, rotationDeg: 0, flipX: false }, nextCfg, row.bgColor || '#FFFFFF')
+                              : row.canvas;
+                          updatePerson(row.id, {
+                            sizeId: s.id,
+                            widthMm: s.widthMm,
+                            heightMm: s.heightMm,
+                            widthIn: s.widthIn,
+                            heightIn: s.heightIn,
+                            canvas: rebuilt,
+                            thumbUrl: rebuilt ? rebuilt.toDataURL('image/jpeg', 0.78) : row.thumbUrl
+                          });
+                        }}
+                      >
+                        {QUICK_SIZES.map((q) => (
+                          <option key={q.id} value={q.id}>{q.label}</option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {/* Rotate */}
                     <div className="pm-mp-row">
                       <span>Rotate:</span>
                       {[
                         { deg: 0, lbl: '0°' },
                         { deg: 270, lbl: '270°' },
-                        { deg: 90, lbl: '90°' }
+                        { deg: 90, lbl: '90°' },
+                        { deg: 180, lbl: '180°' }
                       ].map((opt) => (
                         <button
                           key={opt.deg}
@@ -403,27 +441,6 @@ export default function MultiPersonA4Panel({
                           {opt.lbl}
                         </button>
                       ))}
-
-                      <select
-                        className="form-control"
-                        style={{ padding: '1px 5px', width: 'auto', fontSize: 11, marginLeft: 'auto' }}
-                        value={row.sizeId || 'bd_passport'}
-                        onChange={(e) => {
-                          const s = QUICK_SIZES.find((q) => q.id === e.target.value) || QUICK_SIZES[0];
-                          updatePerson(row.id, {
-                            sizeId: s.id,
-                            widthMm: s.widthMm,
-                            heightMm: s.heightMm,
-                            widthIn: s.widthIn,
-                            heightIn: s.heightIn,
-                            _needsRebuild: Boolean(row.sourceCanvas)
-                          });
-                        }}
-                      >
-                        {QUICK_SIZES.map((q) => (
-                          <option key={q.id} value={q.id}>{q.label}</option>
-                        ))}
-                      </select>
                     </div>
 
                     {/* Optional BG Remove & Auto Brightness (only if sourceCanvas exists) */}
