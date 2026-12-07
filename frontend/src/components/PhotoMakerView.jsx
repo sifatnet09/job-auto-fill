@@ -95,7 +95,7 @@ export default function PhotoMakerView({ showToast }) {
   const [paperPresetId, setPaperPresetId] = useState('a4_portrait');
   const [colsPerRow, setColsPerRow] = useState(0); // 0 = Auto (5 upright / 4 rotated on A4 Portrait!)
   const [copyCount, setCopyCount] = useState(5);
-  const [alignX, setAlignX] = useState('center');
+  const [alignX, setAlignX] = useState('left');
   const [alignY, setAlignY] = useState('top');
   const [sheetPhotoRotate, setSheetPhotoRotate] = useState(0);
   const [gapMm, setGapMm] = useState(3);
@@ -105,9 +105,9 @@ export default function PhotoMakerView({ showToast }) {
   const [borderPx, setBorderPx] = useState(2);
   const [showCutGuides, setShowCutGuides] = useState(false);
 
-  // Multi-Row A4 Sheet Queue: stack 4-5+ different people's photos on ONE A4 page!
+  // Multi-Row A4 Sheet Queue: stack 4-5+ different people's photos serially on the same line OR separate lines!
   const [sheetRows, setSheetRows] = useState([]);
-  const [packSameLine, setPackSameLine] = useState(false);
+  const [packSameLine, setPackSameLine] = useState(true);
   const [multiRowStats, setMultiRowStats] = useState(null);
   const directRowInputRef = useRef(null);
 
@@ -1534,9 +1534,9 @@ export default function PhotoMakerView({ showToast }) {
                   className={`btn btn-sm ${packSameLine ? 'btn-primary' : 'btn-outline'}`}
                   style={packSameLine ? { background: '#059669', borderColor: '#059669' } : undefined}
                   onClick={() => setPackSameLine((v) => !v)}
-                  title="Pack different people side-by-side on the same line to save paper"
+                  title="Put different people & sizes serially on the SAME line (e.g. 3 Passport + 2 Stamp on Line 1)"
                 >
-                  <i className="fa-solid fa-table-cells"></i> {packSameLine ? 'Auto Pack: ON' : 'Auto Pack: OFF'}
+                  <i className="fa-solid fa-table-cells"></i> {packSameLine ? 'Serial Same Line: ON ✓' : 'Serial Same Line: OFF'}
                 </button>
               )}
               {sheetRows.length > 0 && (
@@ -1647,6 +1647,17 @@ export default function PhotoMakerView({ showToast }) {
                     </div>
 
                     <div className="pm-multirow-reorder">
+                      {idx > 0 && packSameLine && (
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${row.startNewLine ? 'btn-primary' : 'btn-outline'}`}
+                          style={{ padding: '2px 7px', fontSize: 11 }}
+                          onClick={() => updateSheetRow(row.id, { startNewLine: !row.startNewLine })}
+                          title="Force this photo to start on a new line"
+                        >
+                          ↵ {row.startNewLine ? 'New Line' : 'Same Line'}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn btn-sm btn-outline"

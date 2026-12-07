@@ -83,8 +83,9 @@ export default function MultiPersonA4Panel({
           heightMm: 48.26,
           widthIn: 1.5,
           heightIn: 1.9,
-          copies: 5,
+          copies: 1,
           rotateDeg: 0,
+          startNewLine: false,
           colsPerRow: 0
         });
       } catch (err) {
@@ -265,34 +266,37 @@ export default function MultiPersonA4Panel({
           <div className="pm-mp-toolbar">
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
               <span style={{ fontSize: 12, fontWeight: 700, color: '#1e293b' }}>Quick Layout:</span>
-              <button type="button" className="btn btn-sm btn-outline" onClick={() => applyAllPreset(5, 0, false)}>
-                5 Upright / Person (5 People = 25)
-              </button>
-              <button type="button" className="btn btn-sm btn-outline" onClick={() => applyAllPreset(4, 270, false)}>
-                4 Rotated / Person (Up to 7 People)
+              <button type="button" className="btn btn-sm btn-outline" onClick={() => applyAllPreset(1, 0, true)}>
+                1 Copy Each (4–5 People on 1 Line)
               </button>
               <button type="button" className="btn btn-sm btn-outline" onClick={() => applyAllPreset(2, 0, true)}>
-                2 Copies Each (Mix Same Line)
+                2 Copies Each (Serial Same Line)
+              </button>
+              <button type="button" className="btn btn-sm btn-outline" onClick={() => applyAllPreset(5, 0, false)}>
+                5 Upright / Person (New Line)
+              </button>
+              <button type="button" className="btn btn-sm btn-outline" onClick={() => applyAllPreset(4, 270, false)}>
+                4 Rotated / Person (New Line)
               </button>
             </div>
 
             <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginLeft: 'auto', flexWrap: 'wrap' }}>
               <button
                 type="button"
-                className={`btn btn-sm ${!packSameLine ? 'btn-primary' : 'btn-outline'}`}
-                onClick={() => setPackSameLine(false)}
-                title="Each person starts on a clean new line"
-              >
-                <i className="fa-solid fa-bars"></i> 1 Person = New Line
-              </button>
-              <button
-                type="button"
                 className={`btn btn-sm ${packSameLine ? 'btn-primary' : 'btn-outline'}`}
                 style={packSameLine ? { background: '#059669', borderColor: '#059669' } : undefined}
                 onClick={() => setPackSameLine(true)}
-                title="Pack multiple people side-by-side on the same line to save glossy paper"
+                title="Mix multiple people & sizes serially on the SAME line (e.g. 3 Passport + 2 Stamp on Line 1)"
               >
-                <i className="fa-solid fa-table-cells"></i> Auto Pack (Save Paper)
+                <i className="fa-solid fa-table-cells"></i> Serial Same Line (Mix Sizes)
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${!packSameLine ? 'btn-primary' : 'btn-outline'}`}
+                onClick={() => setPackSameLine(false)}
+                title="Each person starts on a separate new line"
+              >
+                <i className="fa-solid fa-bars"></i> 1 Person = New Line
               </button>
             </div>
           </div>
@@ -376,7 +380,7 @@ export default function MultiPersonA4Panel({
                       >
                         +
                       </button>
-                      {[2, 4, 5].map((n) => (
+                      {[1, 2, 3, 4, 5].map((n) => (
                         <button
                           key={n}
                           type="button"
@@ -441,6 +445,17 @@ export default function MultiPersonA4Panel({
                           {opt.lbl}
                         </button>
                       ))}
+                      {idx > 0 && packSameLine && (
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${row.startNewLine ? 'btn-primary' : 'btn-outline'}`}
+                          style={{ padding: '1px 6px', fontSize: 11, marginLeft: 'auto' }}
+                          onClick={() => updatePerson(row.id, { startNewLine: !row.startNewLine })}
+                          title="Keep on same line serially OR start a fresh new line"
+                        >
+                          ↵ {row.startNewLine ? 'New Line' : 'Same Line'}
+                        </button>
+                      )}
                     </div>
 
                     {/* Optional BG Remove & Auto Brightness (only if sourceCanvas exists) */}

@@ -1477,9 +1477,9 @@ export function buildMultiRowPrintSheetCanvas(sheetRows = [], options = {}) {
     paperPresetId = 'a4_portrait',
     marginMm = 3.5,
     gapMm = 3,
-    alignX = 'center',
+    alignX = 'left',
     alignY = 'top',
-    packSameLine = false,
+    packSameLine = true,
     showBorder = false,
     borderColor = '#1e293b',
     borderPx = 2,
@@ -1511,6 +1511,10 @@ export function buildMultiRowPrintSheetCanvas(sheetRows = [], options = {}) {
     let curLine = { items: [], widthMm: 0, heightMm: 0 };
     for (const row of sheetRows) {
       if (!row || !row.canvas) continue;
+      if (row.startNewLine && curLine.items.length > 0) {
+        visualLines.push(curLine);
+        curLine = { items: [], widthMm: 0, heightMm: 0 };
+      }
       const rot = ((Number(row.rotateDeg) || 0) % 360 + 360) % 360;
       const swap = rot === 90 || rot === 270;
       const wMm = Number(row.widthMm) || 38.1;
