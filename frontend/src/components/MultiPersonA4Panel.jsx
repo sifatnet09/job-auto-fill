@@ -182,6 +182,44 @@ export default function MultiPersonA4Panel({
 
   const removeRow = (id) => setSheetRows((prev) => prev.filter((r) => r.id !== id));
 
+  // Add a paired Stamp Size (or Passport Size) entry for the SAME person right next to them on the A4 sheet!
+  const handleAddPairedSize = (row, idx) => {
+    const isCurrentlyStamp = (row.sizeId || 'bd_passport') === 'bd_stamp';
+    const targetId = isCurrentlyStamp ? 'bd_passport' : 'bd_stamp';
+    const targetSize = QUICK_SIZES.find((q) => q.id === targetId) || QUICK_SIZES[0];
+    const nextCfg = getCropOutputDimensions(targetSize.id, targetSize.widthMm, targetSize.heightMm);
+    const baseSrc = row.sourceCanvas || row.origCanvas || row.canvas;
+    const rebuilt = row.sourceCanvas
+      ? rebuildPersonCanvas({ ...row, sizeId: targetSize.id, widthMm: targetSize.widthMm, heightMm: targetSize.heightMm })
+      : baseSrc
+        ? renderCroppedPhotoCanvas(baseSrc, { zoom: 1.0, panX: 0, panY: 0, rotationDeg: 0, flipX: false }, nextCfg, row.bgColor || '#FFFFFF')
+        : row.canvas;
+
+    const cleanBaseName = row.label.replace(/\s*\((Stamp|Passport)\)\s*$/i, '');
+    const pairedRow = {
+      ...row,
+      id: `mp_pair_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      label: `${cleanBaseName} (${isCurrentlyStamp ? 'Passport' : 'Stamp'})`,
+      sizeId: targetSize.id,
+      widthMm: targetSize.widthMm,
+      heightMm: targetSize.heightMm,
+      widthIn: targetSize.widthIn,
+      heightIn: targetSize.heightIn,
+      copies: isCurrentlyStamp ? 2 : 2,
+      rotateDeg: 0,
+      startNewLine: false,
+      canvas: rebuilt,
+      thumbUrl: rebuilt ? rebuilt.toDataURL('image/jpeg', 0.78) : row.thumbUrl
+    };
+
+    setSheetRows((prev) => {
+      const next = [...prev];
+      next.splice(idx + 1, 0, pairedRow);
+      return next;
+    });
+    showToast(`Added ${isCurrentlyStamp ? 'Passport (1.5×1.9")' : 'Stamp (20×25mm)'} for ${cleanBaseName} on the same A4 page!`);
+  };
+
   return (
     <div className="panel" style={{ marginBottom: 18 }}>
       <div className="panel-header">
@@ -393,12 +431,12 @@ export default function MultiPersonA4Panel({
                       ))}
                     </div>
 
-                    {/* Photo Size for this person's line */}
+                    {/* Photo Size for this person + 1-click Add Stamp/Passport for SAME person */}
                     <div className="pm-mp-row">
-                      <span>Photo Size:</span>
+                      <span>Size:</span>
                       <select
                         className="form-control"
-                        style={{ padding: '2px 6px', flex: 1, minWidth: 145, fontSize: 11.5 }}
+                        style={{ padding: '2px 6px', flex: 1, minWidth: 120, fontSize: 11.5 }}
                         value={row.sizeId || 'bd_passport'}
                         onChange={(e) => {
                           const s = QUICK_SIZES.find((q) => q.id === e.target.value) || QUICK_SIZES[0];
@@ -424,6 +462,15 @@ export default function MultiPersonA4Panel({
                           <option key={q.id} value={q.id}>{q.label}</option>
                         ))}
                       </select>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-outline"
+                        style={{ padding: '2px 7px', fontSize: 11, borderColor: '#7c3aed', color: '#6d28d9', fontWeight: 700, whiteSpace: 'nowrap' }}
+                        onClick={() => handleAddPairedSize(row, idx)}
+                        title="Add Stamp Size (or Passport Size) of this SAME person right next to them"
+                      >
+                        {(row.sizeId || 'bd_passport') === 'bd_stamp' ? '+ Passport' : '+ Stamp'}
+                      </button>
                     </div>
 
                     {/* Rotate */}
