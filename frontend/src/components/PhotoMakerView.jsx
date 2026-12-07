@@ -146,11 +146,19 @@ export default function PhotoMakerView({ showToast }) {
   );
 
   const handleSwitchStudioMode = (nextMode) => {
+    if (nextMode === 'stamp') {
+      setStudioMode('single');
+      setSizePresetId('bd_stamp');
+      setSheetPhotoRotate(0);
+      setCopyCount(8);
+      return;
+    }
     setStudioMode(nextMode);
     if (nextMode === 'join') {
       setSheetPhotoRotate(0);
       setCopyCount(4);
-    } else {
+    } else if (nextMode === 'single') {
+      if (sizePresetId === 'bd_stamp' || sizePresetId === 'bd_joint') setSizePresetId('bd_passport');
       setCopyCount(5);
     }
   };
@@ -476,31 +484,38 @@ export default function PhotoMakerView({ showToast }) {
     return c;
   };
 
-  const handleAddCurrentPhotoToSheet = (presetCopies = null, presetRotateDeg = null) => {
+  const handleAddCurrentPhotoToSheet = (presetCopies = null, presetRotateDeg = null, overrideSizeId = null) => {
     const fresh = studioMode === 'join' ? jointCanvas : (ensureFreshCroppedCanvas() || croppedCanvasRef.current);
     if (!fresh) {
       showToast('Upload or scan a photo first before adding to the A4 sheet!', 'error');
       return;
     }
-    const snap = cloneCanvasSnapshot(fresh);
+    const targetCfg = overrideSizeId ? getCropOutputDimensions(overrideSizeId) : sizeConfig;
+    const snap = overrideSizeId
+      ? renderCroppedPhotoCanvas(fresh, { zoom: 1.0, panX: 0, panY: 0, rotationDeg: 0, flipX: false }, targetCfg, bgColor)
+      : cloneCanvasSnapshot(fresh);
     const thumbUrl = snap.toDataURL('image/jpeg', 0.78);
     const copies = presetCopies != null ? presetCopies : copyCount;
     const rotateDeg = presetRotateDeg != null ? presetRotateDeg : sheetPhotoRotate;
+    const isStamp = (overrideSizeId || sizePresetId) === 'bd_stamp';
     const newRow = {
       id: `row_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      label: studioMode === 'join' ? `Joint #${sheetRows.length + 1}` : `Photo #${sheetRows.length + 1}`,
+      label: isStamp ? `Stamp #${sheetRows.length + 1}` : studioMode === 'join' ? `Joint #${sheetRows.length + 1}` : `Photo #${sheetRows.length + 1}`,
+      sizeId: overrideSizeId || (studioMode === 'join' ? 'bd_joint' : sizePresetId),
       canvas: snap,
       thumbUrl,
-      widthMm: sizeConfig.widthMm,
-      heightMm: sizeConfig.heightMm,
-      widthIn: sizeConfig.widthIn,
-      heightIn: sizeConfig.heightIn,
+      widthMm: targetCfg.widthMm,
+      heightMm: targetCfg.heightMm,
+      widthIn: targetCfg.widthIn,
+      heightIn: targetCfg.heightIn,
       copies,
       rotateDeg,
       colsPerRow: 0
     };
     setSheetRows((prev) => [...prev, newRow]);
-    showToast(`Added Row #${sheetRows.length + 1} (${copies} copies, ${rotateDeg}°) to A4 Sheet! Upload next photo for the next row.`);
+    showToast(
+      `Added ${isStamp ? 'Stamp Size (20×25mm)' : `Row #${sheetRows.length + 1}`} (${copies} copies, ${rotateDeg}°) to A4 Sheet!`
+    );
   };
 
   const handleAddJointRowToSheet = useCallback(
@@ -847,15 +862,30 @@ export default function PhotoMakerView({ showToast }) {
         )}
       </div>
 
-      {/* STUDIO MODE SWITCHER: SINGLE PASSPORT vs JOIN PHOTO vs MULTI-PERSON A4 (4-5+ PEOPLE ON 1 PAGE) */}
+      {/* STUDIO MODE SWITCHER: SINGLE PASSPORT vs STAMP SIZE vs JOIN PHOTO vs MULTI-PERSON A4 */}
       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 18 }}>
         <button
           type="button"
-          className={`btn ${studioMode === 'single' ? 'btn-primary' : 'btn-outline'}`}
+          className={`btn ${studioMode === 'single' && sizePresetId !== 'bd_stamp' ? 'btn-primary' : 'btn-outline'}`}
           style={{ padding: '10px 16px', fontWeight: 700, fontSize: 13.5 }}
           onClick={() => handleSwitchStudioMode('single')}
         >
-          <i className="fa-solid fa-user"></i> Single Photo (1.5 × 1.9 in)
+          <i className="fa-solid fa-user"></i> Passport Photo (1.5 × 1.9 in)
+        </button>
+        <button
+          type="button"
+          className={`btn ${studioMode === 'single' && sizePresetId === 'bd_stamp' ? 'btn-primary' : 'btn-outline'}`}
+          style={{
+            padding: '10px 16px',
+            fontWeight: 700,
+            fontSize: 13.5,
+            ...(studioMode === 'single' && sizePresetId === 'bd_stamp'
+              ? { background: '#7c3aed', borderColor: '#7c3aed' }
+              : { borderColor: '#7c3aed', color: '#6d28d9' })
+          }}
+          onClick={() => handleSwitchStudioMode('stamp')}
+        >
+          <i className="fa-solid fa-stamp"></i> Stamp Size (20 × 25 mm)
         </button>
         <button
           type="button"
@@ -881,7 +911,7 @@ export default function PhotoMakerView({ showToast }) {
           }}
           onClick={() => handleSwitchStudioMode('multi')}
         >
-          <i className="fa-solid fa-users-rectangle"></i> Multi-Person A4 (4–5+ People on 1 Page){sheetRows.length > 0 ? ` • ${sheetRows.length}` : ''}
+          <i className="fa-solid fa-users-rectangle"></i> Multi-Person A4 (4–5+ People){sheetRows.length > 0 ? ` • ${sheetRows.length}` : ''}
         </button>
       </div>
 
@@ -1475,6 +1505,26 @@ export default function PhotoMakerView({ showToast }) {
                     title="Add current cropped photo as a full A4 line of 5 upright photos (0°)"
                   >
                     <i className="fa-solid fa-plus"></i> Add Line: 5 Copies (Upright 0°)
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    style={{ background: '#7c3aed', borderColor: '#7c3aed' }}
+                    disabled={!croppedPreviewUrl}
+                    onClick={() => handleAddCurrentPhotoToSheet(4, 0, 'bd_stamp')}
+                    title="Add 4 Stamp Size (20 × 25 mm) copies of the current photo onto this same A4 page"
+                  >
+                    <i className="fa-solid fa-stamp"></i> + Add Stamp: 4 Copies (20×25mm)
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-outline"
+                    style={{ borderColor: '#7c3aed', color: '#6d28d9' }}
+                    disabled={!croppedPreviewUrl}
+                    onClick={() => handleAddCurrentPhotoToSheet(8, 0, 'bd_stamp')}
+                    title="Add 8 Stamp Size (20 × 25 mm) copies (1 full line) onto this A4 page"
+                  >
+                    <i className="fa-solid fa-stamp"></i> + Stamp: 8 Copies
                   </button>
                 </>
               )}

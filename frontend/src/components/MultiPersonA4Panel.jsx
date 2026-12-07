@@ -140,10 +140,29 @@ export default function MultiPersonA4Panel({
     }
   };
 
-  const applyAllPreset = (copies, rotateDeg, shouldPack) => {
+  const applyAllPreset = (copies, rotateDeg, shouldPack, sizeObj = null) => {
     setPackSameLine(shouldPack);
-    setSheetRows((prev) => prev.map((r) => ({ ...r, copies, rotateDeg })));
-    showToast(`Applied ${copies} copies (${rotateDeg}°) to all ${sheetRows.length} people on A4!`);
+    setSheetRows((prev) =>
+      prev.map((r) => {
+        if (!sizeObj) return { ...r, copies, rotateDeg };
+        const updated = {
+          ...r,
+          copies,
+          rotateDeg,
+          sizeId: sizeObj.id,
+          widthMm: sizeObj.widthMm,
+          heightMm: sizeObj.heightMm,
+          widthIn: sizeObj.widthIn,
+          heightIn: sizeObj.heightIn
+        };
+        if (updated.sourceCanvas) {
+          const rebuilt = rebuildPersonCanvas(updated);
+          return { ...updated, canvas: rebuilt, thumbUrl: rebuilt.toDataURL('image/jpeg', 0.78) };
+        }
+        return updated;
+      })
+    );
+    showToast(`Applied ${sizeObj ? `${sizeObj.label} • ` : ''}${copies} copies (${rotateDeg}°) to all ${sheetRows.length} people on A4!`);
   };
 
   const moveRow = (idx, dir) => {
@@ -250,6 +269,14 @@ export default function MultiPersonA4Panel({
               </button>
               <button type="button" className="btn btn-sm btn-outline" onClick={() => applyAllPreset(2, 0, true)}>
                 2 Copies Each (Mix Same Line)
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-outline"
+                style={{ borderColor: '#7c3aed', color: '#6d28d9' }}
+                onClick={() => applyAllPreset(8, 0, false, QUICK_SIZES[2])}
+              >
+                <i className="fa-solid fa-stamp"></i> All Stamp Size (20×25mm • 8/line)
               </button>
             </div>
 
