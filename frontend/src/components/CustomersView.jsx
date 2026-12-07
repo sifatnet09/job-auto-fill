@@ -12,8 +12,11 @@ function getCategoryStyle(category) {
   return JOB_CATEGORY_STYLES[category] || JOB_CATEGORY_STYLES['All Job Pdf'];
 }
 
+const PAGE_SIZE = 10;
+
 export default function CustomersView({ currentUser, refreshTrigger, onOpenNewCustomer, onOpenCustomerModal, showToast }) {
   const [search, setSearch] = useState('');
+  const [currentPage, setCurrentPage] = useState(1);
   const [allCustomers, setAllCustomers] = useState(() => {
     try {
       const raw = sessionStorage.getItem('govfill_customers_cache');
@@ -86,6 +89,35 @@ export default function CustomersView({ currentUser, refreshTrigger, onOpenNewCu
       alert(`Delete failed: ${err.message}`);
     }
   };
+
+  // Reset to page 1 when search text changes
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [search]);
+
+  const totalPages = Math.max(1, Math.ceil(customers.length / PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const startIdx = (safePage - 1) * PAGE_SIZE;
+  const paginatedCustomers = useMemo(
+    () => customers.slice(startIdx, startIdx + PAGE_SIZE),
+    [customers, startIdx]
+  );
+
+  useEffect(() => {
+    if (currentPage > totalPages) setCurrentPage(totalPages);
+  }, [currentPage, totalPages]);
+
+  const pageNumbers = useMemo(() => {
+    if (totalPages <= 7) return Array.from({ length: totalPages }, (_, i) => i + 1);
+    const pages = [1];
+    if (safePage > 3) pages.push('...');
+    const start = Math.max(2, safePage - 1);
+    const end = Math.min(totalPages - 1, safePage + 1);
+    for (let p = start; p <= end; p++) pages.push(p);
+    if (safePage < totalPages - 2) pages.push('...');
+    pages.push(totalPages);
+    return pages;
+  }, [safePage, totalPages]);
 
   const matchedDetail = search.trim() && customers.length > 0 ? customers[0] : null;
 
@@ -171,10 +203,10 @@ export default function CustomersView({ currentUser, refreshTrigger, onOpenNewCu
                 </tr>
               </thead>
               <tbody id="customers-table-body">
-                {customers.length === 0 ? (
+                {paginatedCustomers.length === 0 ? (
                   <tr><td colSpan="8" className="text-center text-muted" style={{ padding: 24 }}>No customer profiles found.</td></tr>
                 ) : (
-                  customers.map((c) => {
+                  paginatedCustomers.map((c) => {
                     const catLabel = c.jobCategory || 'All Job Pdf';
                     const catStyle = getCategoryStyle(catLabel);
                     return (
@@ -225,6 +257,63 @@ export default function CustomersView({ currentUser, refreshTrigger, onOpenNewCu
               </tbody>
             </table>
           </div>
+
+          {customers.length > 0 && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 10,
+                marginTop: 16,
+                paddingTop: 12,
+                borderTop: '1px solid #e2e8f0'
+              }}
+            >
+              <span className="text-muted" style={{ fontSize: 12.5, fontWeight: 600 }}>
+                Showing {startIdx + 1}–{Math.min(startIdx + PAGE_SIZE, customers.length)} of {customers.length} profiles (Page {safePage} of {totalPages})
+              </span>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-outline"
+                  disabled={safePage <= 1}
+                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                >
+                  <i className="fa-solid fa-chevron-left"></i> Previous
+                </button>
+
+                {pageNumbers.map((p, idx) =>
+                  p === '...' ? (
+                    <span key={`dots_${idx}`} className="text-muted" style={{ padding: '0 4px', fontSize: 12 }}>
+                      …
+                    </span>
+                  ) : (
+                    <button
+                      key={p}
+                      type="button"
+                      className={`btn btn-sm ${safePage === p ? 'btn-primary' : 'btn-outline'}`}
+                      style={{ minWidth: 32, padding: '4px 8px' }}
+                      onClick={() => setCurrentPage(p)}
+                    >
+                      {p}
+                    </button>
+                  )
+                )}
+
+                <button
+                  type="button"
+                  className="btn btn-sm btn-outline"
+                  disabled={safePage >= totalPages}
+                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                >
+                  Next <i className="fa-solid fa-chevron-right"></i>
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </section>
