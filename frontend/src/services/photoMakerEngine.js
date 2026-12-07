@@ -1503,17 +1503,80 @@ export function buildMultiRowPrintSheetCanvas(sheetRows = [], options = {}) {
   const gapPx = Math.round(gapMm * PX_PER_MM);
   const marginPx = Math.round(marginMm * PX_PER_MM);
 
-  // Pre-compute visual lines across all people
+  // Pre-compute visual shelves across all people
   const visualLines = [];
   let totalRequested = 0;
 
   if (packSameLine) {
-    let curLine = { items: [], widthMm: 0, heightMm: 0 };
+    // 2D Shelf Packer: places photos serially left-to-right AND automatically stacks short Stamp photos
+    // in a 2nd sub-row directly underneath top-row Stamps beside taller Passport/Joint photos!
+    const createShelf = () => ({ items: [], widthMm: 0, heightMm: 0 });
+    let curShelf = createShelf();
+
+    const tryPlaceInShelf = (shelf, cellW, cellH) => {
+      if (shelf.items.length === 0) {
+        return { xMm: 0, yMm: 0 };
+      }
+
+      const eps = 0.15;
+      const isShortStamp = cellH <= 26;
+      const maxShelfH = isShortStamp && shelf.heightMm >= 36 ? shelf.heightMm + 5.5 : Math.max(shelf.heightMm, cellH) + 0.6;
+
+      // Candidate Y levels: top row (0) first, then directly underneath shorter items (e.g. Stamp row 2 beside Passport!)
+      const ySet = new Set([0]);
+      if (isShortStamp && shelf.heightMm >= 36) {
+        for (const r of shelf.items) {
+          const belowY = Number((r.yMm + r.cellH + gapMm).toFixed(2));
+          if (belowY + cellH <= maxShelfH) ySet.add(belowY);
+        }
+      }
+      const candYs = Array.from(ySet).sort((a, b) => a - b);
+
+      // Candidate X positions: left edge (0) + right edge of every placed rect + gapMm
+      const xSet = new Set([0]);
+      for (const r of shelf.items) {
+        xSet.add(Number((r.xMm + r.cellW + gapMm).toFixed(2)));
+      }
+      const candXs = Array.from(xSet).sort((a, b) => a - b);
+
+      // Track rightmost edge on top row so top-row items always flow strictly left-to-right serially
+      let maxTopRight = 0;
+      for (const r of shelf.items) {
+        if (r.yMm < 1) {
+          const rightEdge = r.xMm + r.cellW + gapMm;
+          if (rightEdge > maxTopRight) maxTopRight = rightEdge;
+        }
+      }
+
+      for (const cy of candYs) {
+        for (const cx of candXs) {
+          if (cy === 0 && cx < maxTopRight - eps) continue;
+          if (cx + cellW > usableW + 0.5) continue;
+          if (cy > 0 && cy + cellH > maxShelfH) continue;
+
+          // Guarantee ZERO overlap (including gapMm clearance) with every placed photo in this shelf
+          let collides = false;
+          for (const r of shelf.items) {
+            const sepX = cx + cellW + gapMm - eps <= r.xMm || r.xMm + r.cellW + gapMm - eps <= cx;
+            const sepY = cy + cellH + gapMm - eps <= r.yMm || r.yMm + r.cellH + gapMm - eps <= cy;
+            if (!sepX && !sepY) {
+              collides = true;
+              break;
+            }
+          }
+          if (!collides) {
+            return { xMm: cx, yMm: cy };
+          }
+        }
+      }
+      return null;
+    };
+
     for (const row of sheetRows) {
       if (!row || !row.canvas) continue;
-      if (row.startNewLine && curLine.items.length > 0) {
-        visualLines.push(curLine);
-        curLine = { items: [], widthMm: 0, heightMm: 0 };
+      if (row.startNewLine && curShelf.items.length > 0) {
+        visualLines.push(curShelf);
+        curShelf = createShelf();
       }
       const rot = ((Number(row.rotateDeg) || 0) % 360 + 360) % 360;
       const swap = rot === 90 || rot === 270;
@@ -1525,17 +1588,18 @@ export function buildMultiRowPrintSheetCanvas(sheetRows = [], options = {}) {
       totalRequested += copies;
 
       for (let k = 0; k < copies; k++) {
-        const nextW = curLine.items.length === 0 ? cellW : curLine.widthMm + gapMm + cellW;
-        if (curLine.items.length > 0 && nextW > usableW + 0.5) {
-          visualLines.push(curLine);
-          curLine = { items: [], widthMm: 0, heightMm: 0 };
+        let pos = tryPlaceInShelf(curShelf, cellW, cellH);
+        if (!pos) {
+          visualLines.push(curShelf);
+          curShelf = createShelf();
+          pos = { xMm: 0, yMm: 0 };
         }
-        curLine.items.push({ canvas: row.canvas, rot, swap, cellW, cellH });
-        curLine.widthMm = curLine.items.length === 1 ? cellW : curLine.widthMm + gapMm + cellW;
-        curLine.heightMm = Math.max(curLine.heightMm, cellH);
+        curShelf.items.push({ canvas: row.canvas, rot, swap, xMm: pos.xMm, yMm: pos.yMm, cellW, cellH });
+        curShelf.widthMm = Math.max(curShelf.widthMm, pos.xMm + cellW);
+        curShelf.heightMm = Math.max(curShelf.heightMm, pos.yMm + cellH);
       }
     }
-    if (curLine.items.length > 0) visualLines.push(curLine);
+    if (curShelf.items.length > 0) visualLines.push(curShelf);
   } else {
     for (const row of sheetRows) {
       if (!row || !row.canvas) continue;
@@ -1554,7 +1618,9 @@ export function buildMultiRowPrintSheetCanvas(sheetRows = [], options = {}) {
       while (rem > 0) {
         const cnt = Math.min(cols, rem);
         const items = [];
-        for (let c = 0; c < cnt; c++) items.push({ canvas: row.canvas, rot, swap, cellW, cellH });
+        for (let c = 0; c < cnt; c++) {
+          items.push({ canvas: row.canvas, rot, swap, xMm: c * (cellW + gapMm), yMm: 0, cellW, cellH });
+        }
         visualLines.push({
           items,
           widthMm: cnt * cellW + Math.max(0, cnt - 1) * gapMm,
@@ -1565,7 +1631,7 @@ export function buildMultiRowPrintSheetCanvas(sheetRows = [], options = {}) {
     }
   }
 
-  // Fit as many lines vertically as fit inside usableH
+  // Fit as many shelves vertically as fit inside usableH
   const placedLines = [];
   let totalHeightMm = 0;
   let placedCount = 0;
@@ -1591,23 +1657,22 @@ export function buildMultiRowPrintSheetCanvas(sheetRows = [], options = {}) {
   ctx.imageSmoothingQuality = 'high';
 
   for (const line of placedLines) {
+    const lineW = Math.round(line.widthMm * PX_PER_MM);
     const lineH = Math.round(line.heightMm * PX_PER_MM);
-    const itemWidths = line.items.map((it) => Math.round(it.cellW * PX_PER_MM));
-    const lineW = itemWidths.reduce((a, b) => a + b, 0) + Math.max(0, line.items.length - 1) * gapPx;
 
     let startX = marginPx;
     if (alignX === 'center') startX = Math.round((sheetW - lineW) / 2);
     else if (alignX === 'right') startX = Math.max(marginPx, sheetW - marginPx - lineW);
 
-    let cursorX = startX;
-    const colBoundaries = [startX - Math.round(gapPx / 2)];
+    const colSet = new Set([startX - Math.round(gapPx / 2), startX + lineW + Math.round(gapPx / 2)]);
+    const rowSet = new Set([cursorY - Math.round(gapPx / 2), cursorY + lineH + Math.round(gapPx / 2)]);
 
     for (let c = 0; c < line.items.length; c++) {
       const it = line.items[c];
-      const cardW = itemWidths[c];
+      const cardW = Math.round(it.cellW * PX_PER_MM);
       const cardH = Math.round(it.cellH * PX_PER_MM);
-      const x = cursorX;
-      const y = cursorY;
+      const x = startX + Math.round(it.xMm * PX_PER_MM);
+      const y = cursorY + Math.round(it.yMm * PX_PER_MM);
 
       if (it.rot === 0) {
         ctx.drawImage(it.canvas, x, y, cardW, cardH);
@@ -1630,8 +1695,8 @@ export function buildMultiRowPrintSheetCanvas(sheetRows = [], options = {}) {
         ctx.restore();
       }
 
-      cursorX += cardW + gapPx;
-      colBoundaries.push(c === line.items.length - 1 ? startX + lineW + Math.round(gapPx / 2) : cursorX - Math.round(gapPx / 2));
+      colSet.add(x + cardW + Math.round(gapPx / 2));
+      if (it.yMm > 0) rowSet.add(y - Math.round(gapPx / 2));
     }
 
     if (showCutGuides && line.items.length > 0) {
@@ -1641,13 +1706,14 @@ export function buildMultiRowPrintSheetCanvas(sheetRows = [], options = {}) {
       ctx.setLineDash([10, 8]);
       const topG = clamp(cursorY - Math.round(gapPx / 2), 4, sheetH - 4);
       const botG = clamp(cursorY + lineH + Math.round(gapPx / 2), 4, sheetH - 4);
-      ctx.beginPath();
-      ctx.moveTo(Math.max(4, startX - 16), topG);
-      ctx.lineTo(Math.min(sheetW - 4, startX + lineW + 16), topG);
-      ctx.moveTo(Math.max(4, startX - 16), botG);
-      ctx.lineTo(Math.min(sheetW - 4, startX + lineW + 16), botG);
-      ctx.stroke();
-      for (const rawGx of colBoundaries) {
+      for (const rawGy of rowSet) {
+        const gy = clamp(Math.round(rawGy), 4, sheetH - 4);
+        ctx.beginPath();
+        ctx.moveTo(Math.max(4, startX - 16), gy);
+        ctx.lineTo(Math.min(sheetW - 4, startX + lineW + 16), gy);
+        ctx.stroke();
+      }
+      for (const rawGx of colSet) {
         const gx = clamp(Math.round(rawGx), 4, sheetW - 4);
         ctx.beginPath();
         ctx.moveTo(gx, topG);
