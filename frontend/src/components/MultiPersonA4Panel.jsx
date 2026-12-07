@@ -270,14 +270,6 @@ export default function MultiPersonA4Panel({
               <button type="button" className="btn btn-sm btn-outline" onClick={() => applyAllPreset(2, 0, true)}>
                 2 Copies Each (Mix Same Line)
               </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-outline"
-                style={{ borderColor: '#7c3aed', color: '#6d28d9' }}
-                onClick={() => applyAllPreset(8, 0, false, QUICK_SIZES[2])}
-              >
-                <i className="fa-solid fa-stamp"></i> All Stamp Size (20×25mm • 8/line)
-              </button>
             </div>
 
             <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginLeft: 'auto', flexWrap: 'wrap' }}>
