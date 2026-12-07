@@ -12,6 +12,11 @@ function getCategoryStyle(category) {
   return JOB_CATEGORY_STYLES[category] || JOB_CATEGORY_STYLES['All Job Pdf'];
 }
 
+function getCustomerSerialNum(id) {
+  const m = String(id || '').match(/(\d+)$/);
+  return m ? parseInt(m[1], 10) : Number.MAX_SAFE_INTEGER;
+}
+
 const PAGE_SIZE = 10;
 
 export default function CustomersView({ currentUser, refreshTrigger, onOpenNewCustomer, onOpenCustomerModal, showToast }) {
@@ -45,12 +50,19 @@ export default function CustomersView({ currentUser, refreshTrigger, onOpenNewCu
     loadCustomers();
   }, [refreshTrigger, loadCustomers]);
 
-  // Zero-lag instant client-side filtering (no network request per keystroke)
+  // Zero-lag instant client-side filtering & ascending serial sorting starting from TTC-0001
   const customers = useMemo(() => {
+    const sorted = [...allCustomers].sort((a, b) => {
+      const na = getCustomerSerialNum(a.id);
+      const nb = getCustomerSerialNum(b.id);
+      if (na !== nb) return na - nb;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+
     const q = search.trim().toLowerCase();
-    if (!q) return allCustomers;
+    if (!q) return sorted;
     const qDigits = q.replace(/\D/g, '');
-    return allCustomers.filter((c) => {
+    return sorted.filter((c) => {
       const name = (c.applicantName || '').toLowerCase();
       const id = (c.id || '').toLowerCase();
       const mob = String(c.mobile || '');
