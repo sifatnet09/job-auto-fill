@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react'
 import QRCode from 'qrcode';
 import { API } from '../services/api.js';
 import JoinPhotoPanel from './JoinPhotoPanel.jsx';
+import MultiPersonA4Panel from './MultiPersonA4Panel.jsx';
 import {
   PHOTO_SIZE_PRESETS,
   BG_COLOR_PRESETS,
@@ -104,8 +105,9 @@ export default function PhotoMakerView({ showToast }) {
   const [borderPx, setBorderPx] = useState(2);
   const [showCutGuides, setShowCutGuides] = useState(false);
 
-  // Multi-Row A4 Sheet Queue: stack different customers' photos with independent copy counts & rotations (e.g. Row 1: 4 rotated 270°, Row 2: 5 upright 0°)
+  // Multi-Row A4 Sheet Queue: stack 4-5+ different people's photos on ONE A4 page!
   const [sheetRows, setSheetRows] = useState([]);
+  const [packSameLine, setPackSameLine] = useState(false);
   const [multiRowStats, setMultiRowStats] = useState(null);
   const directRowInputRef = useRef(null);
 
@@ -391,7 +393,7 @@ export default function PhotoMakerView({ showToast }) {
     setCopyCount((prev) => Math.max(1, Math.min(prev, sheetGrid.maxCopies)));
   }, [sheetGrid.maxCopies]);
 
-  // Re-render 300 DPI print sheet (supports BOTH Multi-Row A4 Sheet Queue and Single-Photo Live Preview!)
+  // Re-render 300 DPI print sheet (supports BOTH Multi-Person A4 Sheet Queue and Single/Join Live Preview!)
   useEffect(() => {
     if (sheetRows.length > 0) {
       const res = buildMultiRowPrintSheetCanvas(sheetRows, {
@@ -400,6 +402,7 @@ export default function PhotoMakerView({ showToast }) {
         gapMm,
         alignX,
         alignY,
+        packSameLine,
         showBorder,
         borderColor,
         borderPx,
@@ -412,6 +415,11 @@ export default function PhotoMakerView({ showToast }) {
     }
 
     setMultiRowStats(null);
+    if (studioMode === 'multi') {
+      sheetCanvasRef.current = null;
+      setSheetPreviewUrl('');
+      return;
+    }
     const activeCanvas = studioMode === 'join' ? jointCanvas : croppedCanvasRef.current;
     const hasPreview = studioMode === 'join' ? Boolean(jointCanvas) : Boolean(croppedCanvasRef.current && croppedPreviewUrl);
     if (!activeCanvas || !hasPreview) {
@@ -441,6 +449,7 @@ export default function PhotoMakerView({ showToast }) {
     studioMode,
     jointCanvas,
     sheetRows,
+    packSameLine,
     croppedPreviewUrl,
     paperPresetId,
     sizeConfig.widthMm,
@@ -523,30 +532,43 @@ export default function PhotoMakerView({ showToast }) {
     [showToast]
   );
 
-  const handleAddDirectFileRow = async (file) => {
-    if (!file) return;
-    try {
-      const loaded = await loadPhotoToCanvas(file, 1400);
-      const cropped = renderCroppedPhotoCanvas(loaded, { zoom: 1.0, panX: 0, panY: 0, rotationDeg: 0, flipX: false }, sizeConfig, '#FFFFFF');
-      const thumbUrl = cropped.toDataURL('image/jpeg', 0.78);
-      const copies = sheetPhotoRotate === 90 || sheetPhotoRotate === 270 ? 4 : 5;
-      const newRow = {
-        id: `row_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        label: file.name.replace(/\.[^.]+$/, '').slice(0, 22) || `Photo #${sheetRows.length + 1}`,
-        canvas: cropped,
-        thumbUrl,
-        widthMm: sizeConfig.widthMm,
-        heightMm: sizeConfig.heightMm,
-        widthIn: sizeConfig.widthIn,
-        heightIn: sizeConfig.heightIn,
-        copies,
-        rotateDeg: sheetPhotoRotate,
-        colsPerRow: 0
-      };
-      setSheetRows((prev) => [...prev, newRow]);
-      showToast(`Added "${newRow.label}" (${copies} copies) directly to A4 Sheet!`);
-    } catch (err) {
-      alert(`Could not load photo: ${err.message}`);
+  const handleAddDirectFilesRows = async (fileList) => {
+    const files = Array.from(fileList || []).filter((f) => f && f.type.startsWith('image/'));
+    if (files.length === 0) return;
+    const added = [];
+    for (let idx = 0; idx < files.length; idx++) {
+      const file = files[idx];
+      try {
+        const loaded = await loadPhotoToCanvas(file, 1400);
+        const cropped = renderCroppedPhotoCanvas(loaded, { zoom: 1.0, panX: 0, panY: 0, rotationDeg: 0, flipX: false }, sizeConfig, '#FFFFFF');
+        const thumbUrl = cropped.toDataURL('image/jpeg', 0.78);
+        const copies = sheetPhotoRotate === 90 || sheetPhotoRotate === 270 ? 4 : 5;
+        added.push({
+          id: `row_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+          label: file.name.replace(/\.[^.]+$/, '').slice(0, 20) || `Person #${sheetRows.length + idx + 1}`,
+          sourceCanvas: loaded,
+          maskFloat: null,
+          removeBg: false,
+          bgColor: '#1005F9',
+          autoBrightness: false,
+          sizeId: sizePresetId === 'bd_joint' ? 'bd_joint' : 'bd_passport',
+          canvas: cropped,
+          thumbUrl,
+          widthMm: sizeConfig.widthMm,
+          heightMm: sizeConfig.heightMm,
+          widthIn: sizeConfig.widthIn,
+          heightIn: sizeConfig.heightIn,
+          copies,
+          rotateDeg: sheetPhotoRotate,
+          colsPerRow: 0
+        });
+      } catch (err) {
+        console.warn('Skipped file:', file.name, err);
+      }
+    }
+    if (added.length > 0) {
+      setSheetRows((prev) => [...prev, ...added]);
+      showToast(`Added ${added.length} person${added.length > 1 ? 's' : ''} directly to A4 Sheet!`);
     }
   };
 
@@ -825,12 +847,12 @@ export default function PhotoMakerView({ showToast }) {
         )}
       </div>
 
-      {/* STUDIO MODE SWITCHER: SINGLE PASSPORT (1.5 × 1.9 in) vs JOIN PHOTO (1.9 × 1.5 in — 2 Photos in 1 Frame) */}
+      {/* STUDIO MODE SWITCHER: SINGLE PASSPORT vs JOIN PHOTO vs MULTI-PERSON A4 (4-5+ PEOPLE ON 1 PAGE) */}
       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 18 }}>
         <button
           type="button"
           className={`btn ${studioMode === 'single' ? 'btn-primary' : 'btn-outline'}`}
-          style={{ padding: '10px 18px', fontWeight: 700, fontSize: 14 }}
+          style={{ padding: '10px 16px', fontWeight: 700, fontSize: 13.5 }}
           onClick={() => handleSwitchStudioMode('single')}
         >
           <i className="fa-solid fa-user"></i> Single Photo (1.5 × 1.9 in)
@@ -839,18 +861,39 @@ export default function PhotoMakerView({ showToast }) {
           type="button"
           className={`btn ${studioMode === 'join' ? 'btn-primary' : 'btn-outline'}`}
           style={{
-            padding: '10px 18px',
+            padding: '10px 16px',
             fontWeight: 700,
-            fontSize: 14,
+            fontSize: 13.5,
             ...(studioMode === 'join' ? { background: '#059669', borderColor: '#059669' } : { borderColor: '#059669', color: '#047857' })
           }}
           onClick={() => handleSwitchStudioMode('join')}
         >
-          <i className="fa-solid fa-user-group"></i> Join Photo (1.9 × 1.5 in — 2 Photos in 1 Frame)
+          <i className="fa-solid fa-user-group"></i> Join Photo (1.9 × 1.5 in)
+        </button>
+        <button
+          type="button"
+          className={`btn ${studioMode === 'multi' ? 'btn-primary' : 'btn-outline'}`}
+          style={{
+            padding: '10px 16px',
+            fontWeight: 700,
+            fontSize: 13.5,
+            ...(studioMode === 'multi' ? { background: '#1d4ed8', borderColor: '#1d4ed8' } : { borderColor: '#1d4ed8', color: '#1d4ed8' })
+          }}
+          onClick={() => handleSwitchStudioMode('multi')}
+        >
+          <i className="fa-solid fa-users-rectangle"></i> Multi-Person A4 (4–5+ People on 1 Page){sheetRows.length > 0 ? ` • ${sheetRows.length}` : ''}
         </button>
       </div>
 
-      {studioMode === 'join' ? (
+      {studioMode === 'multi' ? (
+        <MultiPersonA4Panel
+          sheetRows={sheetRows}
+          setSheetRows={setSheetRows}
+          packSameLine={packSameLine}
+          setPackSameLine={setPackSameLine}
+          showToast={showToast}
+        />
+      ) : studioMode === 'join' ? (
         <JoinPhotoPanel
           onJointCanvasReady={setJointCanvas}
           onAddJointRowToSheet={handleAddJointRowToSheet}
@@ -1380,9 +1423,10 @@ export default function PhotoMakerView({ showToast }) {
                 ref={directRowInputRef}
                 type="file"
                 accept="image/*"
+                multiple
                 style={{ display: 'none' }}
                 onChange={(e) => {
-                  if (e.target.files?.[0]) handleAddDirectFileRow(e.target.files[0]);
+                  if (e.target.files?.length) handleAddDirectFilesRows(e.target.files);
                   e.target.value = '';
                 }}
               />
@@ -1447,10 +1491,21 @@ export default function PhotoMakerView({ showToast }) {
                 type="button"
                 className="btn btn-sm btn-outline"
                 onClick={() => directRowInputRef.current?.click()}
-                title="Pick an already-ready passport photo directly from PC as a new row on A4"
+                title="Select 1 or 4–5+ ready passport photos from PC together onto this A4 page"
               >
-                <i className="fa-solid fa-folder-plus"></i> + Ready Photo From PC
+                <i className="fa-solid fa-folder-plus"></i> + Add 4–5 Photos From PC
               </button>
+              {sheetRows.length > 0 && (
+                <button
+                  type="button"
+                  className={`btn btn-sm ${packSameLine ? 'btn-primary' : 'btn-outline'}`}
+                  style={packSameLine ? { background: '#059669', borderColor: '#059669' } : undefined}
+                  onClick={() => setPackSameLine((v) => !v)}
+                  title="Pack different people side-by-side on the same line to save paper"
+                >
+                  <i className="fa-solid fa-table-cells"></i> {packSameLine ? 'Auto Pack: ON' : 'Auto Pack: OFF'}
+                </button>
+              )}
               {sheetRows.length > 0 && (
                 <button
                   type="button"
