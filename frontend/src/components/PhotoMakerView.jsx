@@ -95,6 +95,8 @@ export default function PhotoMakerView({ showToast }) {
   const [paperPresetId, setPaperPresetId] = useState('a4_portrait');
   const [colsPerRow, setColsPerRow] = useState(0); // 0 = Auto (5 upright / 4 rotated on A4 Portrait!)
   const [copyCount, setCopyCount] = useState(5);
+  const [singleStampCopies, setSingleStampCopies] = useState(0); // Live Passport + Stamp combo in Single Photo mode!
+  const [singleStampRotate, setSingleStampRotate] = useState(270);
   const [alignX, setAlignX] = useState('left');
   const [alignY, setAlignY] = useState('top');
   const [sheetPhotoRotate, setSheetPhotoRotate] = useState(0);
@@ -427,6 +429,50 @@ export default function PhotoMakerView({ showToast }) {
       setSheetPreviewUrl('');
       return;
     }
+    // Single Photo Passport + Stamp combo (live 2D packed on the SAME A4 line!)
+    if (studioMode === 'single' && singleStampCopies > 0 && sizePresetId !== 'bd_stamp') {
+      const stampCfg = getCropOutputDimensions('bd_stamp');
+      const stampCanvas = renderCroppedPhotoCanvas(
+        activeCanvas,
+        { zoom: 1.0, panX: 0, panY: 0, rotationDeg: 0, flipX: false },
+        stampCfg,
+        bgColor
+      );
+      const comboRows = [
+        {
+          canvas: activeCanvas,
+          widthMm: sizeConfig.widthMm,
+          heightMm: sizeConfig.heightMm,
+          copies: copyCount,
+          rotateDeg: sheetPhotoRotate,
+          colsPerRow
+        },
+        {
+          canvas: stampCanvas,
+          widthMm: stampCfg.widthMm,
+          heightMm: stampCfg.heightMm,
+          copies: singleStampCopies,
+          rotateDeg: singleStampRotate,
+          colsPerRow: 0
+        }
+      ];
+      const res = buildMultiRowPrintSheetCanvas(comboRows, {
+        paperPresetId,
+        marginMm,
+        gapMm,
+        alignX,
+        alignY,
+        packSameLine: true,
+        showBorder,
+        borderColor,
+        borderPx,
+        showCutGuides
+      });
+      sheetCanvasRef.current = res.canvas;
+      setSheetPreviewUrl(res.canvas.toDataURL('image/jpeg', 0.92));
+      return;
+    }
+
     const { canvas } = buildPhotoPrintSheetCanvas(activeCanvas, {
       paperPresetId,
       photoWidthMm: sizeConfig.widthMm,
@@ -452,9 +498,13 @@ export default function PhotoMakerView({ showToast }) {
     packSameLine,
     croppedPreviewUrl,
     paperPresetId,
+    sizePresetId,
     sizeConfig.widthMm,
     sizeConfig.heightMm,
     copyCount,
+    singleStampCopies,
+    singleStampRotate,
+    bgColor,
     marginMm,
     gapMm,
     alignX,
@@ -1737,7 +1787,7 @@ export default function PhotoMakerView({ showToast }) {
                     value={copyCount}
                     onChange={(e) => setCopyCount(Math.max(1, Math.min(sheetGrid.maxCopies, Number(e.target.value) || 1)))}
                   />
-                  {[4, 5, 8, 10, 15].filter((n) => n <= sheetGrid.maxCopies).map((n) => (
+                  {[3, 4, 5, 8, 10].filter((n) => n <= sheetGrid.maxCopies).map((n) => (
                     <button
                       key={n}
                       type="button"
@@ -1758,6 +1808,46 @@ export default function PhotoMakerView({ showToast }) {
                     Max ({sheetGrid.maxCopies})
                   </button>
                 </div>
+
+                {studioMode === 'single' && sizePresetId !== 'bd_stamp' && (
+                  <div className="nid-control-chip" style={{ background: singleStampCopies > 0 ? '#f5f3ff' : undefined, borderColor: singleStampCopies > 0 ? '#8b5cf6' : undefined }}>
+                    <span style={{ color: '#6d28d9', fontWeight: 700 }}>+ Stamp (20×25mm):</span>
+                    <input
+                      type="number"
+                      className="form-control"
+                      style={{ padding: '4px 6px', width: 54 }}
+                      min={0}
+                      max={24}
+                      value={singleStampCopies}
+                      onChange={(e) => setSingleStampCopies(Math.max(0, Math.min(24, Number(e.target.value) || 0)))}
+                    />
+                    {[0, 2, 4, 6, 8].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        className={`btn btn-sm ${singleStampCopies === n ? 'btn-primary' : 'btn-outline'}`}
+                        style={{
+                          padding: '2px 7px',
+                          ...(singleStampCopies === n && n > 0 ? { background: '#7c3aed', borderColor: '#7c3aed' } : {})
+                        }}
+                        onClick={() => setSingleStampCopies(n)}
+                      >
+                        {n === 0 ? 'OFF' : n}
+                      </button>
+                    ))}
+                    {singleStampCopies > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-outline"
+                        style={{ padding: '2px 7px', fontSize: 11 }}
+                        onClick={() => setSingleStampRotate((r) => (r === 270 ? 0 : 270))}
+                        title="Toggle Stamp orientation (270° rotated stacks 2×2 beside Passport cleanly)"
+                      >
+                        {singleStampRotate}°
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 <div className="nid-control-chip">
                   <span>Photo Rotate:</span>
