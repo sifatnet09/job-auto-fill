@@ -723,9 +723,16 @@ export async function loadPhotoToCanvas(source, maxDim = 1600) {
   }
 }
 
-// Singleton MediaPipe SelfieSegmenter loader (Fallback #2 if ISNet ONNX is unavailable)
+// Singleton AI model loaders
+let cachedMulticlassSegmenterPromise = null;
 let cachedSegmenterPromise = null;
 let cachedImglyModPromise = null;
+
+export const BG_QUALITY_PRESETS = [
+  { id: 'hd', label: 'HD (ISNet FP16)', model: 'isnet_fp16', desc: 'Best balance — sharp hair & collar matting (~84 MB, cached)' },
+  { id: 'ultra', label: 'Ultra Max (FP32)', model: 'isnet', desc: 'Maximum full-precision accuracy for busy curtains/backlights (~168 MB, cached)' },
+  { id: 'fast', label: 'Fast (Quantized)', model: 'isnet_quint8', desc: 'Faster download for slow connections (~42 MB, cached)' }
+];
 
 async function getImglyBgRemover() {
   if (cachedImglyModPromise) return cachedImglyModPromise;
@@ -734,6 +741,33 @@ async function getImglyBgRemover() {
     throw err;
   });
   return cachedImglyModPromise;
+}
+
+async function getMediaPipeMulticlassSegmenter() {
+  if (cachedMulticlassSegmenterPromise) return cachedMulticlassSegmenterPromise;
+  cachedMulticlassSegmenterPromise = (async () => {
+    const visionMod = await import(
+      /* @vite-ignore */ 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm'
+    );
+    const { FilesetResolver, ImageSegmenter } = visionMod;
+    const fileset = await FilesetResolver.forVisionTasks(
+      'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
+    );
+    return await ImageSegmenter.createFromOptions(fileset, {
+      baseOptions: {
+        modelAssetPath:
+          'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite',
+        delegate: 'CPU'
+      },
+      runningMode: 'IMAGE',
+      outputCategoryMask: false,
+      outputConfidenceMasks: true
+    });
+  })().catch((err) => {
+    cachedMulticlassSegmenterPromise = null;
+    throw err;
+  });
+  return cachedMulticlassSegmenterPromise;
 }
 
 async function getMediaPipeSegmenter() {
@@ -761,6 +795,541 @@ async function getMediaPipeSegmenter() {
     throw err;
   });
   return cachedSegmenterPromise;
+}
+
+/**
+ * Perceptual RGB color distance (redmean-weighted, 0..~765 scale)
+ */
+function colorDistPerceptual(r1, g1, b1, r2, g2, b2) {
+  const rMean = (r1 + r2) * 0.5;
+  const dr = r1 - r2;
+  const dg = g1 - g2;
+  const db = b1 - b2;
+  return Math.sqrt(
+    (2 + rMean / 256) * dr * dr +
+    4 * dg * dg +
+    (2 + (255 - rMean) / 256) * db * db
+  ) * 0.57735;
+}
+
+/**
+ * Analyzes border pixels to estimate the original background color and uniformity
+ * (detects solid royal-blue/white/red/sky studio backdrops vs busy indoor curtains)
+ */
+function analyzeBorderBackground(srcData, mask, W, H) {
+  const rs = [];
+  const gs = [];
+  const bs = [];
+  const step = Math.max(2, Math.floor(Math.min(W, H) / 90));
+
+  const pushIf = (x, y, requireBgMask) => {
+    const k = y * W + x;
+    if (requireBgMask && mask && mask[k] >= 0.22) return;
+    const i = k * 4;
+    rs.push(srcData[i]);
+    gs.push(srcData[i + 1]);
+    bs.push(srcData[i + 2]);
+  };
+
+  for (const requireBg of [true, false]) {
+    rs.length = 0;
+    gs.length = 0;
+    bs.length = 0;
+    const topBand = Math.min(18, Math.max(4, Math.floor(H * 0.04)));
+    for (let x = 0; x < W; x += step) {
+      for (let y = 0; y < topBand; y += Math.max(2, Math.floor(topBand / 4))) {
+        pushIf(x, y, requireBg);
+      }
+    }
+    const sideLimit = Math.floor(H * 0.78);
+    const sideOffsets = [1, 4, 8, W - 2, W - 5, W - 9];
+    for (let y = topBand; y < sideLimit; y += step) {
+      for (const sx of sideOffsets) {
+        const cx = clamp(sx, 0, W - 1);
+        pushIf(cx, y, requireBg);
+      }
+    }
+    if (rs.length >= 24) break;
+  }
+
+  if (rs.length < 12 && mask) {
+    for (let y = 0; y < H; y += step * 2) {
+      for (let x = 0; x < W; x += step * 2) {
+        const k = y * W + x;
+        if (mask[k] < 0.12) {
+          const i = k * 4;
+          rs.push(srcData[i]);
+          gs.push(srcData[i + 1]);
+          bs.push(srcData[i + 2]);
+        }
+      }
+    }
+  }
+
+  if (rs.length === 0) {
+    return { r: 240, g: 240, b: 240, spread: 99, isSolidBg: false, isNearUniformBg: false };
+  }
+
+  const sR = rs.slice().sort((a, b) => a - b);
+  const sG = gs.slice().sort((a, b) => a - b);
+  const sB = bs.slice().sort((a, b) => a - b);
+  const mid = Math.floor(sR.length / 2);
+  const medR = sR[mid];
+  const medG = sG[mid];
+  const medB = sB[mid];
+
+  // Robust spread (80th percentile Euclidean distance from median, ignoring rare outliers/borders)
+  const dists = new Float32Array(rs.length);
+  for (let i = 0; i < rs.length; i++) {
+    const dr = rs[i] - medR;
+    const dg = gs[i] - medG;
+    const db = bs[i] - medB;
+    dists[i] = Math.sqrt(dr * dr + dg * dg + db * db);
+  }
+  dists.sort();
+  const p80 = dists[Math.min(dists.length - 1, Math.floor(dists.length * 0.80))] || 0;
+  const p50 = dists[Math.floor(dists.length * 0.50)] || 0;
+  const spread = p50 * 0.45 + p80 * 0.55;
+
+  return {
+    r: medR,
+    g: medG,
+    b: medB,
+    spread,
+    isSolidBg: spread < 18,
+    isNearUniformBg: spread < 32
+  };
+}
+
+/**
+ * Pads extreme tall/wide photos with edge-replicated pixels so ISNet's 1024x1024 inference
+ * never distorts face/ear aspect ratios, then crops the returned mask back to exact W x H.
+ */
+function prepareAspectSafeCanvas(sourceCanvas) {
+  const W = sourceCanvas.width;
+  const H = sourceCanvas.height;
+  const aspect = W / Math.max(1, H);
+  if (aspect >= 0.65 && aspect <= 1.55) {
+    return { canvas: sourceCanvas, padLeft: 0, padTop: 0, padW: W, padH: H, padded: false };
+  }
+  let padW = W;
+  let padH = H;
+  let padLeft = 0;
+  let padTop = 0;
+  if (aspect < 0.65) {
+    padW = Math.round(H * 0.72);
+    padLeft = Math.floor((padW - W) / 2);
+  } else {
+    padH = Math.round(W / 1.38);
+    padTop = Math.floor((padH - H) / 2);
+  }
+  const c = document.createElement('canvas');
+  c.width = padW;
+  c.height = padH;
+  const ctx = c.getContext('2d');
+  // Replicate border pixels outward so there is no artificial hard black/white seam
+  ctx.drawImage(sourceCanvas, padLeft, padTop);
+  if (padLeft > 0) {
+    ctx.drawImage(sourceCanvas, 0, 0, 1, H, 0, padTop, padLeft, H);
+    const rightW = padW - padLeft - W;
+    if (rightW > 0) ctx.drawImage(sourceCanvas, W - 1, 0, 1, H, padLeft + W, padTop, rightW, H);
+  }
+  if (padTop > 0) {
+    ctx.drawImage(sourceCanvas, 0, 0, W, 1, padLeft, 0, W, padTop);
+    const botH = padH - padTop - H;
+    if (botH > 0) ctx.drawImage(sourceCanvas, 0, H - 1, W, 1, padLeft, padTop + H, W, botH);
+  }
+  return { canvas: c, padLeft, padTop, padW, padH, padded: true };
+}
+
+/**
+ * Sanity check that an inferred mask actually segmented a subject (not empty or completely solid)
+ */
+function isMaskReasonable(mask) {
+  if (!mask || mask.length === 0) return false;
+  let fg = 0;
+  const step = Math.max(1, Math.floor(mask.length / 40000));
+  let total = 0;
+  for (let i = 0; i < mask.length; i += step) {
+    const v = mask[i];
+    if (Number.isNaN(v)) return false;
+    if (v >= 0.48) fg++;
+    total++;
+  }
+  const ratio = fg / Math.max(1, total);
+  return ratio >= 0.015 && ratio <= 0.992;
+}
+
+/**
+ * 5-Stage Studio Portrait Mask Post-Processor:
+ * 1. Ultra-faint background noise floor cleanup
+ * 2. Largest foreground connected-component filter (drops stray curtain/chair/wall specks + their halos; keeps 2nd person if >= 9%)
+ * 3. Tiny enclosed interior pinhole filling (fixes bright glints on white shirts/hijabs/glasses without filling arm-waist gaps!)
+ * 4. Contrast-gated full-RGB Joint-Bilateral edge snapping (snaps upscaled neural alpha onto exact native hair/ear/collar pixels!)
+ * 5. Closed-form Porter-Duff linear alpha matting for solid/near-uniform studio backdrops (zero royal-blue or pure-white rim!)
+ */
+function refinePortraitMask(rawMask, srcData, W, H, engine = 'isnet-fp16') {
+  const N = W * H;
+  const mask = new Float32Array(rawMask);
+
+  // Stage 1: Clean sensor ghost haze at extremes while keeping full continuous soft hair alpha
+  for (let i = 0; i < N; i++) {
+    const a = mask[i];
+    if (a <= 0.02) mask[i] = 0;
+    else if (a >= 0.992) mask[i] = 1;
+  }
+
+  const bgMeta = analyzeBorderBackground(srcData, mask, W, H);
+
+  // Stage 2: Connected-component foreground island cleanup
+  const labels = new Int32Array(N);
+  const queue = new Int32Array(N);
+  const compAreas = [0];
+  const compTouchesBottom = [false];
+  let nextLabel = 1;
+  let maxArea = 0;
+
+  for (let i = 0; i < N; i++) {
+    if (labels[i] !== 0 || mask[i] < 0.42) continue;
+    const lbl = nextLabel++;
+    let qh = 0;
+    let qt = 0;
+    queue[qt++] = i;
+    labels[i] = lbl;
+    let touchesBot = false;
+
+    while (qh < qt) {
+      const k = queue[qh++];
+      const x = k % W;
+      const y = (k - x) / W;
+      if (y >= H - 2) touchesBot = true;
+      if (x > 0) {
+        const nk = k - 1;
+        if (labels[nk] === 0 && mask[nk] >= 0.42) { labels[nk] = lbl; queue[qt++] = nk; }
+      }
+      if (x + 1 < W) {
+        const nk = k + 1;
+        if (labels[nk] === 0 && mask[nk] >= 0.42) { labels[nk] = lbl; queue[qt++] = nk; }
+      }
+      if (y > 0) {
+        const nk = k - W;
+        if (labels[nk] === 0 && mask[nk] >= 0.42) { labels[nk] = lbl; queue[qt++] = nk; }
+      }
+      if (y + 1 < H) {
+        const nk = k + W;
+        if (labels[nk] === 0 && mask[nk] >= 0.42) { labels[nk] = lbl; queue[qt++] = nk; }
+      }
+    }
+    compAreas.push(qt);
+    compTouchesBottom.push(touchesBot);
+    if (qt > maxArea) maxArea = qt;
+  }
+
+  if (maxArea > N * 0.015 && nextLabel > 2) {
+    const keep = new Uint8Array(nextLabel);
+    for (let l = 1; l < nextLabel; l++) {
+      if (compAreas[l] >= maxArea * 0.09 || (compTouchesBottom[l] && compAreas[l] >= maxArea * 0.035)) {
+        keep[l] = 1;
+      }
+    }
+    // Remove stray floating islands & their immediate 3px faint soft halos
+    let hadRejected = false;
+    const isRejected = new Uint8Array(N);
+    for (let i = 0; i < N; i++) {
+      const l = labels[i];
+      if (l > 0 && !keep[l]) {
+        mask[i] = 0;
+        isRejected[i] = 1;
+        hadRejected = true;
+      }
+    }
+    if (hadRejected) {
+      for (let y = 0; y < H; y++) {
+        const row = y * W;
+        for (let x = 0; x < W; x++) {
+          const k = row + x;
+          if (!isRejected[k]) continue;
+          const y0 = Math.max(0, y - 4);
+          const y1 = Math.min(H - 1, y + 4);
+          const x0 = Math.max(0, x - 4);
+          const x1 = Math.min(W - 1, x + 4);
+          for (let ny = y0; ny <= y1; ny++) {
+            const nRow = ny * W;
+            for (let nx = x0; nx <= x1; nx++) {
+              const nk = nRow + nx;
+              if (mask[nk] > 0 && mask[nk] < 0.48 && !keep[labels[nk]]) {
+                mask[nk] = 0;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Stage 3: Fill tiny enclosed interior pinholes (preserve real gaps like arm-waist triangles!)
+  const visitedBg = new Uint8Array(N);
+  let qh = 0;
+  let qt = 0;
+  const seedOuterBg = (k) => {
+    if (!visitedBg[k] && mask[k] <= 0.35) {
+      visitedBg[k] = 1;
+      queue[qt++] = k;
+    }
+  };
+  for (let x = 0; x < W; x++) {
+    seedOuterBg(x);
+    seedOuterBg((H - 1) * W + x);
+  }
+  for (let y = 1; y < H - 1; y++) {
+    seedOuterBg(y * W);
+    seedOuterBg(y * W + (W - 1));
+  }
+  while (qh < qt) {
+    const k = queue[qh++];
+    const x = k % W;
+    const y = (k - x) / W;
+    if (x > 0) seedOuterBg(k - 1);
+    if (x + 1 < W) seedOuterBg(k + 1);
+    if (y > 0) seedOuterBg(k - W);
+    if (y + 1 < H) seedOuterBg(k + W);
+  }
+
+  const maxHoleArea = Math.max(40, Math.round(N * 0.0022));
+  for (let i = 0; i < N; i++) {
+    if (visitedBg[i] || mask[i] > 0.35) continue;
+    let hHead = 0;
+    let hTail = 0;
+    visitedBg[i] = 1;
+    queue[hTail++] = i;
+    while (hHead < hTail) {
+      const k = queue[hHead++];
+      const x = k % W;
+      const y = (k - x) / W;
+      if (x > 0 && !visitedBg[k - 1] && mask[k - 1] <= 0.35) { visitedBg[k - 1] = 1; queue[hTail++] = k - 1; }
+      if (x + 1 < W && !visitedBg[k + 1] && mask[k + 1] <= 0.35) { visitedBg[k + 1] = 1; queue[hTail++] = k + 1; }
+      if (y > 0 && !visitedBg[k - W] && mask[k - W] <= 0.35) { visitedBg[k - W] = 1; queue[hTail++] = k - W; }
+      if (y + 1 < H && !visitedBg[k + W] && mask[k + W] <= 0.35) { visitedBg[k + W] = 1; queue[hTail++] = k + W; }
+    }
+    if (hTail <= maxHoleArea) {
+      for (let j = 0; j < hTail; j++) {
+        const hk = queue[j];
+        mask[hk] = 1.0;
+        const hx = hk % W;
+        const hy = (hk - hx) / W;
+        if (hx > 0 && mask[hk - 1] < 0.92) mask[hk - 1] = 0.92;
+        if (hx + 1 < W && mask[hk + 1] < 0.92) mask[hk + 1] = 0.92;
+        if (hy > 0 && mask[hk - W] < 0.92) mask[hk - W] = 0.92;
+        if (hy + 1 < H && mask[hk + W] < 0.92) mask[hk + W] = 0.92;
+      }
+    }
+  }
+
+  // Mark narrow boundary band (~2-4px around semi-transparent/step transitions)
+  const isEdge = new Uint8Array(N);
+  const markR = engine.startsWith('isnet') ? 2 : 4;
+  for (let y = 1; y < H - 1; y++) {
+    const row = y * W;
+    for (let x = 1; x < W - 1; x++) {
+      const k = row + x;
+      const a = mask[k];
+      if (
+        (a > 0.015 && a < 0.985) ||
+        Math.abs(a - mask[k - 1]) > 0.25 ||
+        Math.abs(a - mask[k + 1]) > 0.25 ||
+        Math.abs(a - mask[k - W]) > 0.25 ||
+        Math.abs(a - mask[k + W]) > 0.25
+      ) {
+        const y0 = Math.max(0, y - markR);
+        const y1 = Math.min(H - 1, y + markR);
+        const x0 = Math.max(0, x - markR);
+        const x1 = Math.min(W - 1, x + markR);
+        for (let ny = y0; ny <= y1; ny++) {
+          const nr = ny * W;
+          for (let nx = x0; nx <= x1; nx++) isEdge[nr + nx] = 1;
+        }
+      }
+    }
+  }
+
+  // Stage 4: Contrast-gated full-RGB Joint-Bilateral edge snapping (snaps upscaled neural boundary to true pixels!)
+  const isNeuralHd = engine.startsWith('isnet');
+  const biRad = isNeuralHd ? 2 : 4;
+  const invTwoSigS2 = 1 / (2 * (isNeuralHd ? 1.8 : 3.2) ** 2);
+  const invTwoSigC2 = 1 / (2 * (isNeuralHd ? 20 : 24) ** 2);
+  const biStrength = isNeuralHd ? 0.48 : 0.82;
+  const snapped = new Float32Array(mask);
+
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    for (let x = 0; x < W; x++) {
+      const k = row + x;
+      if (!isEdge[k]) continue;
+      const p4 = k * 4;
+      const cr = srcData[p4];
+      const cg = srcData[p4 + 1];
+      const cb = srcData[p4 + 2];
+
+      let minLum = 255, maxLum = 0;
+      let maxCd2 = 0;
+      let sumW = 0;
+      let sumA = 0;
+      const y0 = Math.max(0, y - biRad);
+      const y1 = Math.min(H - 1, y + biRad);
+      const x0 = Math.max(0, x - biRad);
+      const x1 = Math.min(W - 1, x + biRad);
+      for (let ny = y0; ny <= y1; ny++) {
+        const dy = ny - y;
+        const nr = ny * W;
+        for (let nx = x0; nx <= x1; nx++) {
+          const dx = nx - x;
+          const nk = nr + nx;
+          const np4 = nk * 4;
+          const nrC = srcData[np4];
+          const ngC = srcData[np4 + 1];
+          const nbC = srcData[np4 + 2];
+          const dr = nrC - cr;
+          const dg = ngC - cg;
+          const db = nbC - cb;
+          const cd2 = dr * dr + dg * dg + db * db;
+          if (cd2 > maxCd2) maxCd2 = cd2;
+          const lum = (nrC * 77 + ngC * 150 + nbC * 29) >> 8;
+          if (lum < minLum) minLum = lum;
+          if (lum > maxLum) maxLum = lum;
+          const w = Math.exp(-(dx * dx + dy * dy) * invTwoSigS2 - cd2 * invTwoSigC2);
+          sumW += w;
+          sumA += w * mask[nk];
+        }
+      }
+      // Only snap when there is a real RGB contrast edge (never bleed across same-color peach shirt / pink curtain!)
+      if (sumW > 0 && (maxCd2 > 900 || (maxLum - minLum) > 26)) {
+        const guided = sumA / sumW;
+        const contrastGate = clamp((Math.sqrt(maxCd2) - 24) / 52, 0, 1);
+        const mix = biStrength * contrastGate;
+        snapped[k] = mask[k] * (1 - mix) + guided * mix;
+      }
+    }
+  }
+
+  // Stage 5: Exact Closed-Form Porter-Duff Linear Alpha Matting for solid / near-uniform studio backdrops
+  // (e.g. royal blue #0000FF, pure white #FFFFFF, sky blue, visa red — eliminates 100% of fringe between hair strands & white hijab/shirt!)
+  if (bgMeta.isSolidBg || bgMeta.isNearUniformBg) {
+    const out = new Float32Array(snapped);
+    const tightBgDist = Math.max(15, bgMeta.spread * 1.45);
+    const baseBlend = bgMeta.isSolidBg ? 0.72 : 0.48;
+
+    for (let y = 0; y < H; y++) {
+      const row = y * W;
+      for (let x = 0; x < W; x++) {
+        const k = row + x;
+        if (!isEdge[k]) continue;
+        const a = snapped[k];
+        if (a <= 0.005) continue;
+
+        const p4 = k * 4;
+        const cr = srcData[p4];
+        const cg = srcData[p4 + 1];
+        const cb = srcData[p4 + 2];
+
+        // Estimate local background color (handles slight studio lighting vignette on blue/white backdrop)
+        let lbr = 0, lbg = 0, lbb = 0, lbw = 0;
+        const bgRad = 8;
+        for (let dy = -bgRad; dy <= bgRad; dy += 2) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= H) continue;
+          const nr = ny * W;
+          for (let dx = -bgRad; dx <= bgRad; dx += 2) {
+            const nx = x + dx;
+            if (nx < 0 || nx >= W) continue;
+            const nk = nr + nx;
+            if (snapped[nk] <= 0.03) {
+              const np4 = nk * 4;
+              const d2 = dx * dx + dy * dy + 1;
+              const w = 1 / d2;
+              lbr += srcData[np4] * w;
+              lbg += srcData[np4 + 1] * w;
+              lbb += srcData[np4 + 2] * w;
+              lbw += w;
+            }
+          }
+        }
+        const br = lbw > 0 ? lbr / lbw : bgMeta.r;
+        const bg = lbw > 0 ? lbg / lbw : bgMeta.g;
+        const bb = lbw > 0 ? lbb / lbw : bgMeta.b;
+
+        const dBg = Math.hypot(cr - br, cg - bg, cb - bb);
+
+        // Estimate local solid interior foreground color well-separated from studio backdrop
+        let sfr = 0, sfg = 0, sfb = 0, sfw = 0;
+        const fgRad = 7;
+        for (let dy = -fgRad; dy <= fgRad; dy += 2) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= H) continue;
+          const nr = ny * W;
+          for (let dx = -fgRad; dx <= fgRad; dx += 2) {
+            const nx = x + dx;
+            if (nx < 0 || nx >= W) continue;
+            const nk = nr + nx;
+            if (snapped[nk] >= 0.96) {
+              const np4 = nk * 4;
+              const nR = srcData[np4], nG = srcData[np4 + 1], nB = srcData[np4 + 2];
+              const ndBg = Math.hypot(nR - br, nG - bg, nB - bb);
+              if (ndBg < 36) continue;
+              const w = (1 / (dx * dx + dy * dy + 1)) * (isEdge[nk] ? 0.08 : 1.0);
+              sfr += nR * w;
+              sfg += nG * w;
+              sfb += nB * w;
+              sfw += w;
+            }
+          }
+        }
+        if (sfw <= 0) continue;
+
+        const fr = sfr / sfw;
+        const fg = sfg / sfw;
+        const fb = sfb / sfw;
+        const bfR = fr - br;
+        const bfG = fg - bg;
+        const bfB = fb - bb;
+        const bfLen2 = bfR * bfR + bfG * bfG + bfB * bfB;
+        if (bfLen2 < 2704) continue; // Skip low-contrast pairs (e.g. white shirt on white BG, ||F-B|| < 52)!
+
+        const cbR = cr - br;
+        const cbG = cg - bg;
+        const cbB = cb - bb;
+        const tRaw = (cbR * bfR + cbG * bfG + cbB * bfB) / bfLen2;
+        const t = clamp(tRaw, 0, 1);
+
+        // Perpendicular distance from C to line segment [B, F]
+        const pr = cbR - t * bfR;
+        const pg = cbG - t * bfG;
+        const pb = cbB - t * bfB;
+        const perp = Math.sqrt(pr * pr + pg * pg + pb * pb);
+
+        const nearOutside =
+          (x >= 1 && snapped[k - 1] < 0.72) ||
+          (x + 1 < W && snapped[k + 1] < 0.72) ||
+          (y >= 1 && snapped[k - W] < 0.72) ||
+          (y + 1 < H && snapped[k + W] < 0.72) ||
+          (x >= 2 && snapped[k - 2] < 0.35) ||
+          (x + 2 < W && snapped[k + 2] < 0.35) ||
+          (y >= 2 && snapped[k - 2 * W] < 0.35) ||
+          (y + 2 < H && snapped[k + 2 * W] < 0.35);
+
+        if (dBg <= tightBgDist && (a < 0.90 || nearOutside) && tRaw < 0.08) {
+          // Pure backdrop pixel lingering between hair strands or against ear/hijab rim
+          out[k] = 0;
+        } else if (perp < 30 && (a < 0.99 || (nearOutside && t < 0.90 && perp < 24))) {
+          const lineConfidence = 1 - perp / 30;
+          const w = (a >= 0.99 ? Math.max(baseBlend, 0.80) : baseBlend) * lineConfidence;
+          out[k] = clamp(a * (1 - w) + t * w, 0, 1);
+        }
+      }
+    }
+    return { mask: out, bgMeta };
+  }
+
+  return { mask: snapped, bgMeta };
 }
 
 /**
@@ -799,36 +1368,15 @@ function resizeFloatMask(src, srcW, srcH, dstW, dstH) {
 }
 
 /**
- * Offline fallback: Edge-connected studio background flood-fill with soft matting
+ * Offline fallback: Adaptive multi-seed studio background flood-fill (handles lighting vignettes)
  */
 function computeOfflineEdgeMask(canvas) {
   const W = canvas.width;
   const H = canvas.height;
   const d = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
-
-  // Sample border pixels (top edge + upper left/right edges) to estimate background color
-  const rs = [], gs = [], bs = [];
-  const step = Math.max(2, Math.floor(Math.min(W, H) / 80));
-  for (let x = 0; x < W; x += step) {
-    for (let y = 0; y < Math.min(18, H); y += 3) {
-      const i = (y * W + x) * 4;
-      rs.push(d[i]); gs.push(d[i + 1]); bs.push(d[i + 2]);
-    }
-  }
-  for (let y = 0; y < Math.floor(H * 0.65); y += step) {
-    for (const x of [2, 6, W - 3, W - 7]) {
-      const cx = clamp(x, 0, W - 1);
-      const i = (y * W + cx) * 4;
-      rs.push(d[i]); gs.push(d[i + 1]); bs.push(d[i + 2]);
-    }
-  }
-  rs.sort((a, b) => a - b);
-  gs.sort((a, b) => a - b);
-  bs.sort((a, b) => a - b);
-  const mid = Math.floor(rs.length / 2);
-  const bgR = rs[mid] || 240;
-  const bgG = gs[mid] || 240;
-  const bgB = bs[mid] || 240;
+  const meta = analyzeBorderBackground(d, null, W, H);
+  const bgR = meta.r, bgG = meta.g, bgB = meta.b;
+  const tol = clamp(Math.max(36, meta.spread * 2.1), 36, 72);
 
   const isBg = new Uint8Array(W * H);
   const queue = new Int32Array(W * H);
@@ -836,23 +1384,20 @@ function computeOfflineEdgeMask(canvas) {
 
   const distAt = (idx) => {
     const p = idx * 4;
-    const dr = d[p] - bgR;
-    const dg = d[p + 1] - bgG;
-    const db = d[p + 2] - bgB;
-    return Math.sqrt(dr * dr + dg * dg + db * db);
+    return colorDistPerceptual(d[p], d[p + 1], d[p + 2], bgR, bgG, bgB);
   };
 
   const trySeed = (x, y) => {
     const k = y * W + x;
     if (isBg[k]) return;
-    if (distAt(k) <= 56) {
+    if (distAt(k) <= tol) {
       isBg[k] = 1;
       queue[qt++] = k;
     }
   };
 
   for (let x = 0; x < W; x++) trySeed(x, 0);
-  for (let y = 1; y < Math.floor(H * 0.8); y++) {
+  for (let y = 1; y < Math.floor(H * 0.85); y++) {
     trySeed(0, y);
     trySeed(W - 1, y);
   }
@@ -863,20 +1408,20 @@ function computeOfflineEdgeMask(canvas) {
     const y = (k - x) / W;
     const p = k * 4;
     const cr = d[p], cg = d[p + 1], cb = d[p + 2];
-    const neighbors = [];
-    if (x > 0) neighbors.push(k - 1);
-    if (x + 1 < W) neighbors.push(k + 1);
-    if (y > 0) neighbors.push(k - W);
-    if (y + 1 < H) neighbors.push(k + W);
-    for (const nk of neighbors) {
-      if (isBg[nk]) continue;
+    const pushN = (nk) => {
+      if (isBg[nk]) return;
       const np = nk * 4;
-      const localDiff = Math.abs(d[np] - cr) + Math.abs(d[np + 1] - cg) + Math.abs(d[np + 2] - cb);
-      if (distAt(nk) <= 68 || (distAt(nk) <= 95 && localDiff <= 28)) {
+      const localDiff = colorDistPerceptual(d[np], d[np + 1], d[np + 2], cr, cg, cb);
+      const gd = distAt(nk);
+      if (gd <= tol * 1.05 || (gd <= tol * 1.55 && localDiff <= 14)) {
         isBg[nk] = 1;
         queue[qt++] = nk;
       }
-    }
+    };
+    if (x > 0) pushN(k - 1);
+    if (x + 1 < W) pushN(k + 1);
+    if (y > 0) pushN(k - W);
+    if (y + 1 < H) pushN(k + W);
   }
 
   const mask = new Float32Array(W * H);
@@ -885,65 +1430,191 @@ function computeOfflineEdgeMask(canvas) {
 }
 
 /**
- * Generates a high-resolution Float32Array foreground mask (0 = background, 1 = person)
- * Tier 1: @imgly/background-removal ISNet neural matting (remove.bg-grade precision on curtains/busy backgrounds!)
- * Tier 2: MediaPipe SelfieSegmenter fallback
- * Tier 3: Offline edge-connected studio matting fallback
+ * Decodes an @imgly/background-removal output Blob (raw image/x-rgba8 or PNG) into a Float32Array alpha mask.
  */
-export async function generatePortraitMask(sourceCanvas, onStatus = null) {
+async function decodeImglyAlphaBlob(resultBlob, padW, padH, padLeft, padTop, W, H) {
+  const mime = String(resultBlob.type || '').toLowerCase();
+  if (mime.includes('x-rgba8') || mime.includes('x-alpha8')) {
+    const buf = new Uint8Array(await resultBlob.arrayBuffer());
+    if (buf.length === padW * padH * 4) {
+      const mask = new Float32Array(W * H);
+      for (let y = 0; y < H; y++) {
+        const srcRow = (y + padTop) * padW;
+        const dstRow = y * W;
+        for (let x = 0; x < W; x++) {
+          mask[dstRow + x] = buf[(srcRow + x + padLeft) * 4 + 3] / 255;
+        }
+      }
+      return mask;
+    }
+    if (buf.length === padW * padH) {
+      const mask = new Float32Array(W * H);
+      for (let y = 0; y < H; y++) {
+        const srcRow = (y + padTop) * padW;
+        const dstRow = y * W;
+        for (let x = 0; x < W; x++) {
+          mask[dstRow + x] = buf[srcRow + x + padLeft] / 255;
+        }
+      }
+      return mask;
+    }
+  }
+
+  // Fallback decode via Image / Canvas (PNG)
+  const resUrl = URL.createObjectURL(resultBlob);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Failed to decode cutout mask'));
+      el.src = resUrl;
+    });
+    const maskCanvas = document.createElement('canvas');
+    maskCanvas.width = padW;
+    maskCanvas.height = padH;
+    const mCtx = maskCanvas.getContext('2d', { willReadFrequently: true });
+    mCtx.drawImage(img, 0, 0, padW, padH);
+    const rgba = mCtx.getImageData(padLeft, padTop, W, H).data;
+    const mask = new Float32Array(W * H);
+    for (let i = 0, p = 0; p < W * H; i += 4, p++) {
+      mask[p] = rgba[i + 3] / 255;
+    }
+    return mask;
+  } finally {
+    URL.revokeObjectURL(resUrl);
+  }
+}
+
+/**
+ * Generates a studio-grade, high-resolution Float32Array foreground mask (0 = background, 1 = person)
+ * Tier 1: @imgly/background-removal ISNet neural matting (default 'hd' = full FP16, optional 'ultra' = FP32, 'fast' = quint8)
+ *         fed with lossless PNG + aspect-ratio safe edge padding + lossless raw alpha extraction
+ * Tier 2: MediaPipe Selfie Multiclass (256x256 hair+face+skin+clothes) -> SelfieSegmenter fallback
+ * Tier 3: Offline adaptive perceptual studio matting fallback
+ * Followed by 5-stage studio mask refinement (island removal, pinhole fill, bilateral edge snap, Porter-Duff solid BG matting).
+ */
+export async function generatePortraitMask(sourceCanvas, onStatus = null, options = {}) {
   const W = sourceCanvas.width;
   const H = sourceCanvas.height;
+  const quality = options?.quality || 'hd'; // 'hd' (isnet_fp16) | 'ultra' (isnet fp32) | 'fast' (isnet_quint8)
+  const srcData = sourceCanvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
 
-  // Tier 1: ISNet Neural Matting (@imgly/background-removal) — 100% browser-side, cached in IndexedDB
+  // Model cascade order based on requested quality
+  const modelOrder =
+    quality === 'ultra'
+      ? [
+          { model: 'isnet', engine: 'isnet-fp32', label: 'Ultra Max AI (ISNet FP32)' },
+          { model: 'isnet_fp16', engine: 'isnet-fp16', label: 'HD AI (ISNet FP16)' },
+          { model: 'isnet_quint8', engine: 'isnet-q8', label: 'Fast AI (ISNet Q8)' }
+        ]
+      : quality === 'fast'
+        ? [
+            { model: 'isnet_quint8', engine: 'isnet-q8', label: 'Fast AI (ISNet Q8)' },
+            { model: 'isnet_fp16', engine: 'isnet-fp16', label: 'HD AI (ISNet FP16)' }
+          ]
+        : [
+            { model: 'isnet_fp16', engine: 'isnet-fp16', label: 'HD AI (ISNet FP16)' },
+            { model: 'isnet_quint8', engine: 'isnet-q8', label: 'Fast AI (ISNet Q8)' }
+          ];
+
+  // Tier 1: ISNet Neural Matting (@imgly/background-removal) — 100% browser-side, lossless PNG input
   try {
-    if (onStatus) onStatus('Loading HD AI background remover (ISNet)...');
+    if (onStatus) onStatus(`Loading ${modelOrder[0].label}...`);
     const imgly = await getImglyBgRemover();
-    const inputBlob = await new Promise((resolve) => sourceCanvas.toBlob(resolve, 'image/jpeg', 0.94));
-    if (inputBlob && typeof imgly.removeBackground === 'function') {
-      const resultBlob = await imgly.removeBackground(inputBlob, {
-        model: 'isnet_quint8',
-        output: { format: 'image/png', quality: 1 },
-        progress: (key, current, total) => {
-          if (!onStatus) return;
-          if (total > 0 && /fetch|download/i.test(String(key))) {
-            const pct = Math.min(99, Math.round((current / total) * 100));
-            onStatus(`Loading AI cutout model (${pct}% — cached after 1st use)...`);
-          } else if (/compute|infer/i.test(String(key))) {
-            onStatus('Removing background cleanly with HD AI...');
+    if (typeof imgly.removeBackground === 'function') {
+      const prep = prepareAspectSafeCanvas(sourceCanvas);
+      const inputBlob = await new Promise((resolve) => prep.canvas.toBlob(resolve, 'image/png'));
+      if (inputBlob) {
+        for (const candidate of modelOrder) {
+          try {
+            const resultBlob = await imgly.removeBackground(inputBlob, {
+              model: candidate.model,
+              device: 'cpu',
+              fetchArgs: { cache: 'force-cache' },
+              output: { format: 'image/x-rgba8', quality: 1 },
+              progress: (key, current, total) => {
+                if (!onStatus) return;
+                if (total > 0 && /fetch|download/i.test(String(key))) {
+                  const pct = Math.min(99, Math.round((current / total) * 100));
+                  onStatus(`Downloading ${candidate.label} (${pct}% — cached after 1st use)...`);
+                } else if (/compute|infer/i.test(String(key))) {
+                  onStatus(`Cutting out hair & edges with ${candidate.label}...`);
+                }
+              }
+            });
+            if (!resultBlob) continue;
+            if (onStatus) onStatus('Refining hair strands, ears & collar edges...');
+            const rawMask = await decodeImglyAlphaBlob(
+              resultBlob,
+              prep.padW,
+              prep.padH,
+              prep.padLeft,
+              prep.padTop,
+              W,
+              H
+            );
+            if (!isMaskReasonable(rawMask)) {
+              console.warn(`${candidate.model} returned degenerate mask, trying fallback.`);
+              continue;
+            }
+            const refined = refinePortraitMask(rawMask, srcData, W, H, candidate.engine);
+            return {
+              mask: refined.mask,
+              bgMeta: refined.bgMeta,
+              engine: candidate.engine,
+              engineLabel: candidate.label + (refined.bgMeta.isSolidBg ? ' + Studio Matte' : '')
+            };
+          } catch (modelErr) {
+            console.warn(`ISNet (${candidate.model}) failed:`, modelErr?.message || modelErr);
           }
-        }
-      });
-
-      if (resultBlob) {
-        const resUrl = URL.createObjectURL(resultBlob);
-        try {
-          const img = await new Promise((resolve, reject) => {
-            const el = new Image();
-            el.onload = () => resolve(el);
-            el.onerror = () => reject(new Error('Failed to decode cutout mask'));
-            el.src = resUrl;
-          });
-          const maskCanvas = document.createElement('canvas');
-          maskCanvas.width = W;
-          maskCanvas.height = H;
-          const mCtx = maskCanvas.getContext('2d', { willReadFrequently: true });
-          mCtx.drawImage(img, 0, 0, W, H);
-          const rgba = mCtx.getImageData(0, 0, W, H).data;
-          const mask = new Float32Array(W * H);
-          for (let i = 0, p = 0; p < W * H; i += 4, p++) {
-            mask[p] = rgba[i + 3] / 255;
-          }
-          return { mask, engine: 'isnet-hd-ai' };
-        } finally {
-          URL.revokeObjectURL(resUrl);
         }
       }
     }
   } catch (err) {
-    console.warn('ISNet HD background remover failed, trying MediaPipe fallback:', err.message);
+    console.warn('ISNet module failed, trying MediaPipe fallback:', err?.message || err);
   }
 
-  // Tier 2: MediaPipe SelfieSegmenter fallback
+  // Tier 2A: MediaPipe Selfie Multiclass (hair + face + body skin + clothes + accessories)
+  try {
+    if (onStatus) onStatus('Loading portrait AI fallback (MediaPipe Multiclass)...');
+    const mcSeg = await getMediaPipeMulticlassSegmenter();
+    if (onStatus) onStatus('Segmenting portrait & refining edges...');
+    const segScale = Math.min(1, 768 / Math.max(W, H));
+    const sw = Math.max(64, Math.round(W * segScale));
+    const sh = Math.max(64, Math.round(H * segScale));
+    const segCanvas = document.createElement('canvas');
+    segCanvas.width = sw;
+    segCanvas.height = sh;
+    segCanvas.getContext('2d').drawImage(sourceCanvas, 0, 0, sw, sh);
+
+    const result = mcSeg.segment(segCanvas);
+    const masks = result?.confidenceMasks || [];
+    if (masks.length >= 2) {
+      // Class 0 = background; foreground = 1 - P(background)
+      const bgObj = masks[0];
+      const bgArr = bgObj.getAsFloat32Array();
+      const mw = bgObj.width || sw;
+      const mh = bgObj.height || sh;
+      const fg = new Float32Array(bgArr.length);
+      for (let i = 0; i < bgArr.length; i++) fg[i] = clamp(1 - bgArr[i], 0, 1);
+      if (typeof result.close === 'function') result.close();
+      const resized = resizeFloatMask(fg, mw, mh, W, H);
+      if (isMaskReasonable(resized)) {
+        const refined = refinePortraitMask(resized, srcData, W, H, 'mediapipe-ai');
+        return {
+          mask: refined.mask,
+          bgMeta: refined.bgMeta,
+          engine: 'mediapipe-ai',
+          engineLabel: 'AI Portrait Cutout (MediaPipe)'
+        };
+      }
+    }
+    if (typeof result?.close === 'function') result.close();
+  } catch (err) {
+    console.warn('MediaPipe multiclass unavailable, trying SelfieSegmenter:', err?.message || err);
+  }
+
+  // Tier 2B: MediaPipe SelfieSegmenter fallback
   try {
     if (onStatus) onStatus('Loading fast AI background remover...');
     const segmenter = await getMediaPipeSegmenter();
@@ -971,72 +1642,290 @@ export async function generatePortraitMask(sourceCanvas, onStatus = null) {
         for (let i = 0; i < copy.length; i++) copy[i] = 1 - copy[i];
       }
       if (typeof result.close === 'function') result.close();
+      const resized = resizeFloatMask(copy, mw, mh, W, H);
+      const refined = refinePortraitMask(resized, srcData, W, H, 'mediapipe-ai');
       return {
-        mask: resizeFloatMask(copy, mw, mh, W, H),
-        engine: 'mediapipe-ai'
+        mask: refined.mask,
+        bgMeta: refined.bgMeta,
+        engine: 'mediapipe-ai',
+        engineLabel: 'AI Portrait Cutout'
       };
     }
     if (typeof result?.close === 'function') result.close();
   } catch (err) {
-    console.warn('MediaPipe AI segmenter unavailable, using offline studio matting:', err.message);
+    console.warn('MediaPipe AI segmenter unavailable, using offline studio matting:', err?.message || err);
   }
 
-  // Tier 3: Offline studio matting fallback
+  // Tier 3: Offline perceptual studio matting fallback
   if (onStatus) onStatus('Applying offline studio background matting...');
+  const offlineRaw = computeOfflineEdgeMask(sourceCanvas);
+  const refined = refinePortraitMask(offlineRaw, srcData, W, H, 'offline-matting');
   return {
-    mask: computeOfflineEdgeMask(sourceCanvas),
-    engine: 'offline-matting'
+    mask: refined.mask,
+    bgMeta: refined.bgMeta,
+    engine: 'offline-matting',
+    engineLabel: 'Offline Studio Matting'
   };
 }
 
 /**
- * Smooths mask alpha with a fast separable box blur for silky hair/shoulder edges
+ * Continuous soft-feathered manual brush stroke along segment (x0, y0) -> (x1, y1).
+ * Eliminates dotted gaps on fast drags and jagged hard-edged circles.
  */
-function smoothAlphaMask(src, W, H, radius) {
-  if (radius <= 0) return src;
-  const r = Math.min(6, Math.round(radius));
-  const tmp = new Float32Array(W * H);
-  const out = new Float32Array(W * H);
+export function applySoftBrushSegment(maskFloat, W, H, x0, y0, x1, y1, radiusSrc, mode = 'erase', hardness = 0.62) {
+  if (!maskFloat || radiusSrc <= 0) return;
+  const dist = Math.hypot(x1 - x0, y1 - y0);
+  const step = Math.max(1, radiusSrc * 0.28);
+  const steps = Math.max(1, Math.ceil(dist / step));
+  const r = Math.max(2, radiusSrc);
+  const innerR = r * clamp(hardness, 0.1, 0.98);
+  const featherSpan = Math.max(0.5, r - innerR);
+  const isErase = mode === 'erase';
 
-  for (let y = 0; y < H; y++) {
-    const row = y * W;
-    let sum = 0;
-    let cnt = 0;
-    for (let x = 0; x <= Math.min(r, W - 1); x++) {
-      sum += src[row + x];
-      cnt++;
-    }
-    for (let x = 0; x < W; x++) {
-      tmp[row + x] = sum / cnt;
-      const addX = x + r + 1;
-      if (addX < W) { sum += src[row + addX]; cnt++; }
-      const remX = x - r;
-      if (remX >= 0) { sum -= src[row + remX]; cnt--; }
+  for (let s = 0; s <= steps; s++) {
+    const t = steps === 0 ? 0 : s / steps;
+    const cx = x0 + (x1 - x0) * t;
+    const cy = y0 + (y1 - y0) * t;
+    const minY = Math.max(0, Math.floor(cy - r));
+    const maxY = Math.min(H - 1, Math.ceil(cy + r));
+    const minX = Math.max(0, Math.floor(cx - r));
+    const maxX = Math.min(W - 1, Math.ceil(cx + r));
+    for (let y = minY; y <= maxY; y++) {
+      const row = y * W;
+      const dy = y - cy;
+      for (let x = minX; x <= maxX; x++) {
+        const dx = x - cx;
+        const d = Math.hypot(dx, dy);
+        if (d > r) continue;
+        let strength = 1;
+        if (d > innerR) {
+          const u = clamp((r - d) / featherSpan, 0, 1);
+          strength = u * u * (3 - 2 * u);
+        }
+        const k = row + x;
+        if (isErase) {
+          const next = 1 - strength;
+          if (next < maskFloat[k]) maskFloat[k] = next;
+        } else {
+          if (strength > maskFloat[k]) maskFloat[k] = strength;
+        }
+      }
     }
   }
+}
 
-  for (let x = 0; x < W; x++) {
-    let sum = 0;
-    let cnt = 0;
-    for (let y = 0; y <= Math.min(r, H - 1); y++) {
-      sum += tmp[y * W + x];
-      cnt++;
+/**
+ * 1-Click Magic Erase / Magic Restore: edge-aware perceptual flood-fill from (seedX, seedY)
+ * with soft 1px anti-aliased boundary so stray curtain corners or enclosed arm gaps erase cleanly!
+ */
+export function applyMagicEraseFlood(maskFloat, sourceCanvas, seedX, seedY, options = {}) {
+  if (!maskFloat || !sourceCanvas) return 0;
+  const { tolerance = 32, mode = 'erase', maxFraction = 0.42 } = options;
+  const W = sourceCanvas.width;
+  const H = sourceCanvas.height;
+  const sx = clamp(Math.round(seedX), 0, W - 1);
+  const sy = clamp(Math.round(seedY), 0, H - 1);
+  const N = W * H;
+  const data = sourceCanvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
+
+  // Average small 3x3 seed patch to resist single-pixel camera noise
+  let sr = 0, sg = 0, sb = 0, sc = 0;
+  for (let dy = -1; dy <= 1; dy++) {
+    const ny = clamp(sy + dy, 0, H - 1);
+    for (let dx = -1; dx <= 1; dx++) {
+      const nx = clamp(sx + dx, 0, W - 1);
+      const p = (ny * W + nx) * 4;
+      sr += data[p]; sg += data[p + 1]; sb += data[p + 2]; sc++;
     }
+  }
+  sr /= sc; sg /= sc; sb /= sc;
+
+  const isErase = mode === 'erase';
+  const visited = new Uint8Array(N);
+  const filled = new Uint8Array(N);
+  const queue = new Int32Array(N);
+  const seedIdx = sy * W + sx;
+  visited[seedIdx] = 1;
+  filled[seedIdx] = 1;
+  let qh = 0, qt = 0;
+  queue[qt++] = seedIdx;
+  const maxPixels = Math.round(N * maxFraction);
+  const localStop = Math.max(10, tolerance * 0.68);
+
+  while (qh < qt && qt < maxPixels) {
+    const k = queue[qh++];
+    const x = k % W;
+    const y = (k - x) / W;
+    const p = k * 4;
+    const cr = data[p], cg = data[p + 1], cb = data[p + 2];
+
+    const checkNeighbor = (nk) => {
+      if (visited[nk]) return;
+      visited[nk] = 1;
+      if (isErase ? maskFloat[nk] <= 0.01 : maskFloat[nk] >= 0.99) return;
+      const np = nk * 4;
+      const nr = data[np], ng = data[np + 1], nb = data[np + 2];
+      const seedDist = colorDistPerceptual(nr, ng, nb, sr, sg, sb);
+      if (seedDist > tolerance) return;
+      const stepDist = colorDistPerceptual(nr, ng, nb, cr, cg, cb);
+      if (stepDist > localStop) return;
+      filled[nk] = 1;
+      queue[qt++] = nk;
+    };
+
+    if (x > 0) checkNeighbor(k - 1);
+    if (x + 1 < W) checkNeighbor(k + 1);
+    if (y > 0) checkNeighbor(k - W);
+    if (y + 1 < H) checkNeighbor(k + W);
+  }
+
+  for (let i = 0; i < qt; i++) {
+    maskFloat[queue[i]] = isErase ? 0.0 : 1.0;
+  }
+
+  // Soft 1px anti-aliased edge feather right along the flood boundary
+  for (let i = 0; i < qt; i++) {
+    const k = queue[i];
+    const x = k % W;
+    const y = (k - x) / W;
+    const featherN = (nk) => {
+      if (filled[nk]) return;
+      const np = nk * 4;
+      const d = colorDistPerceptual(data[np], data[np + 1], data[np + 2], sr, sg, sb);
+      if (d <= tolerance * 1.38) {
+        const u = clamp((d - tolerance * 0.85) / Math.max(6, tolerance * 0.53), 0, 1);
+        if (isErase) maskFloat[nk] = Math.min(maskFloat[nk], u);
+        else maskFloat[nk] = Math.max(maskFloat[nk], 1 - u);
+      }
+    };
+    if (x > 0) featherN(k - 1);
+    if (x + 1 < W) featherN(k + 1);
+    if (y > 0) featherN(k - W);
+    if (y + 1 < H) featherN(k + W);
+  }
+
+  return qt;
+}
+
+/**
+ * Smooths mask alpha with a fast separable box blur (supports fractional radii via linear blend)
+ */
+function smoothAlphaMask(src, W, H, radius) {
+  if (radius <= 0.01) return src;
+  const rLo = Math.floor(radius);
+  const rHi = Math.min(6, Math.ceil(radius));
+  const frac = radius - rLo;
+
+  const boxPass = (r) => {
+    if (r <= 0) return src;
+    const tmp = new Float32Array(W * H);
+    const out = new Float32Array(W * H);
     for (let y = 0; y < H; y++) {
-      out[y * W + x] = sum / cnt;
-      const addY = y + r + 1;
-      if (addY < H) { sum += tmp[addY * W + x]; cnt++; }
-      const remY = y - r;
-      if (remY >= 0) { sum -= tmp[remY * W + x]; cnt--; }
+      const row = y * W;
+      let sum = 0;
+      let cnt = 0;
+      for (let x = 0; x <= Math.min(r, W - 1); x++) { sum += src[row + x]; cnt++; }
+      for (let x = 0; x < W; x++) {
+        tmp[row + x] = sum / cnt;
+        const addX = x + r + 1;
+        if (addX < W) { sum += src[row + addX]; cnt++; }
+        const remX = x - r;
+        if (remX >= 0) { sum -= src[row + remX]; cnt--; }
+      }
     }
+    for (let x = 0; x < W; x++) {
+      let sum = 0;
+      let cnt = 0;
+      for (let y = 0; y <= Math.min(r, H - 1); y++) { sum += tmp[y * W + x]; cnt++; }
+      for (let y = 0; y < H; y++) {
+        out[y * W + x] = sum / cnt;
+        const addY = y + r + 1;
+        if (addY < H) { sum += tmp[addY * W + x]; cnt++; }
+        const remY = y - r;
+        if (remY >= 0) { sum -= tmp[remY * W + x]; cnt--; }
+      }
+    }
+    return out;
+  };
+
+  if (rLo === rHi || frac <= 0.01) return boxPass(rLo);
+  const loBuf = boxPass(rLo);
+  const hiBuf = boxPass(rHi);
+  const blended = new Float32Array(W * H);
+  for (let i = 0; i < W * H; i++) {
+    blended[i] = loBuf[i] * (1 - frac) + hiBuf[i] * frac;
+  }
+  return blended;
+}
+
+/**
+ * Smooth fractional circular morphological erosion ("Edge Trim / Choke")
+ * Shaves faint 0.25..3 px outer halo rims without creating staircase aliasing.
+ */
+function erodeAlphaMaskFractional(src, W, H, chokePx) {
+  const amt = clamp(Number(chokePx) || 0, 0, 3.5);
+  if (amt <= 0.01) return src;
+  const rLo = Math.floor(amt);
+  const rHi = Math.ceil(amt);
+  const frac = amt - rLo;
+
+  const erodeStep = (input, r) => {
+    if (r <= 0) return input;
+    const out = new Float32Array(input);
+    const r2 = r * r + 0.35;
+    for (let y = 0; y < H; y++) {
+      const row = y * W;
+      for (let x = 0; x < W; x++) {
+        const k = row + x;
+        const cur = input[k];
+        if (cur <= 0.001) continue;
+        // Fast skip deep solid interior
+        if (
+          cur >= 0.999 &&
+          x >= r && x < W - r && y >= r && y < H - r &&
+          input[k - r] >= 0.999 && input[k + r] >= 0.999 &&
+          input[k - r * W] >= 0.999 && input[k + r * W] >= 0.999
+        ) {
+          continue;
+        }
+        let minV = cur;
+        const y0 = Math.max(0, y - r);
+        const y1 = Math.min(H - 1, y + r);
+        const x0 = Math.max(0, x - r);
+        const x1 = Math.min(W - 1, x + r);
+        for (let ny = y0; ny <= y1; ny++) {
+          const dy = ny - y;
+          const dy2 = dy * dy;
+          const nr = ny * W;
+          for (let nx = x0; nx <= x1; nx++) {
+            const dx = nx - x;
+            if (dx * dx + dy2 <= r2) {
+              const v = input[nr + nx];
+              if (v < minV) minV = v;
+            }
+          }
+        }
+        out[k] = minV;
+      }
+    }
+    return out;
+  };
+
+  if (rLo === rHi || frac <= 0.01) return erodeStep(src, rLo);
+  const loBuf = erodeStep(src, rLo);
+  const hiBuf = erodeStep(src, rHi);
+  const out = new Float32Array(W * H);
+  for (let i = 0; i < W * H; i++) {
+    out[i] = loBuf[i] * (1 - frac) + hiBuf[i] * frac;
   }
   return out;
 }
 
 /**
  * Renders the processed full-frame studio image:
- * - Background replacement (with soft edge feather + subtle studio gradient option)
+ * - Soft hair-preserving neural alpha shaping + fractional Edge Trim (Choke) + Feather
  * - Beauty enhancements (brightness, contrast, saturation, warmth, skin smoothing, sharpness)
+ * - True Porter-Duff Alpha-Unmixing foreground color decontamination + ambient bounce-light despill!
  */
 export function renderStudioPhotoCanvas(sourceCanvas, maskFloat, options = {}) {
   const {
@@ -1044,28 +1933,49 @@ export function renderStudioPhotoCanvas(sourceCanvas, maskFloat, options = {}) {
     bgColor = '#1005F9',
     studioGradient = false,
     autoStudioRelight = true,
-    maskThreshold = 0.52,
-    edgeFeather = 1,
+    maskThreshold = 0.50,
+    edgeFeather = 0,
+    edgeChoke = 0.25,
+    haloCleanup = 0.85,
+    bgMeta = null,
     enhance = DEFAULT_ENHANCE
   } = options;
 
   const W = sourceCanvas.width;
   const H = sourceCanvas.height;
+  const N = W * H;
   const srcCtx = sourceCanvas.getContext('2d', { willReadFrequently: true });
   const srcData = srcCtx.getImageData(0, 0, W, H).data;
 
-  // Build refined alpha buffer with slight halo-tightening + soft feathering
+  // Build refined alpha buffer — preserves full continuous soft hair matte instead of clipping [0.41..0.63]!
   let alphaBuf = null;
-  if (removeBg && maskFloat && maskFloat.length === W * H) {
-    const rawAlpha = new Float32Array(W * H);
-    const low = clamp(maskThreshold - 0.11, 0.08, 0.86);
-    const high = clamp(maskThreshold + 0.11, low + 0.06, 0.98);
-    const span = high - low;
-    for (let i = 0; i < W * H; i++) {
-      const t = clamp((maskFloat[i] - low) / span, 0, 1);
-      rawAlpha[i] = t * t * (3 - 2 * t);
+  if (removeBg && maskFloat && maskFloat.length === N) {
+    const shaped = new Float32Array(N);
+    const delta = maskThreshold - 0.50;
+    if (Math.abs(delta) < 0.005) {
+      for (let i = 0; i < N; i++) {
+        const a = maskFloat[i];
+        shaped[i] = a <= 0.02 ? 0 : a >= 0.985 ? 1 : a;
+      }
+    } else {
+      // Smooth gamma curve tightens (>0.50) or expands (<0.50) soft hair wisps without staircase clipping!
+      const gamma = Math.pow(2, delta * 4.6);
+      const lowCut = delta > 0 ? clamp(delta * 0.55, 0.02, 0.22) : 0.015;
+      const highCut = delta < 0 ? clamp(1 + delta * 0.45, 0.78, 0.985) : 0.985;
+      const span = Math.max(0.2, highCut - lowCut);
+      for (let i = 0; i < N; i++) {
+        const a = maskFloat[i];
+        if (a <= lowCut) {
+          shaped[i] = 0;
+        } else if (a >= highCut) {
+          shaped[i] = 1;
+        } else {
+          shaped[i] = Math.pow((a - lowCut) / span, gamma);
+        }
+      }
     }
-    alphaBuf = edgeFeather > 0 ? smoothAlphaMask(rawAlpha, W, H, edgeFeather) : rawAlpha;
+    const choked = edgeChoke > 0.01 ? erodeAlphaMaskFractional(shaped, W, H, edgeChoke) : shaped;
+    alphaBuf = edgeFeather > 0.01 ? smoothAlphaMask(choked, W, H, edgeFeather) : choked;
   }
 
   // Step 1: Auto Studio Relighting (fixes backlit/hazy mobile photos automatically!) + user tone sliders
@@ -1073,7 +1983,6 @@ export function renderStudioPhotoCanvas(sourceCanvas, maskFloat, options = {}) {
     ? analyzeSubjectLighting(srcData, maskFloat, W, H)
     : { blackFloor: 0, gamma: 1.0, shadowLift: 0, gainR: 1, gainG: 1, gainB: 1 };
 
-  // Precompute 256-entry LUT for ultra-fast backlit dehaze + filmic studio exposure curve
   const toneLut = new Float32Array(256);
   const blackFloor = relight.blackFloor;
   const denom = Math.max(120, 255 - blackFloor);
@@ -1083,7 +1992,6 @@ export function renderStudioPhotoCanvas(sourceCanvas, maskFloat, options = {}) {
       n = Math.pow(n, relight.gamma);
     }
     if (relight.shadowLift > 0) {
-      // Lift dark shadows smoothly without touching bright whites
       n = clamp(n + relight.shadowLift * 0.18 * (1 - n) * (1 - n) * Math.sqrt(n + 0.02), 0, 1);
     }
     toneLut[v] = n * 255;
@@ -1096,18 +2004,31 @@ export function renderStudioPhotoCanvas(sourceCanvas, maskFloat, options = {}) {
   const smoothAmt = clamp((Number(enhance.skinSmooth) || 0) / 100, 0, 1);
   const sharpAmt = clamp((Number(enhance.sharpness) || 0) / 100, 0, 1);
 
-  const subj = new Uint8ClampedArray(W * H * 3);
+  const mapColor = (sr, sg, sb) => {
+    let r = toneLut[clamp(Math.round(sr), 0, 255)] * relight.gainR;
+    let g = toneLut[clamp(Math.round(sg), 0, 255)] * relight.gainG;
+    let b = toneLut[clamp(Math.round(sb), 0, 255)] * relight.gainB;
+    r = (r - 128) * contrastFactor + 128 + brightOffset + warmth;
+    g = (g - 128) * contrastFactor + 128 + brightOffset + warmth * 0.25;
+    b = (b - 128) * contrastFactor + 128 + brightOffset - warmth * 0.8;
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    return [
+      clamp(lum + (r - lum) * satFactor, 0, 255),
+      clamp(lum + (g - lum) * satFactor, 0, 255),
+      clamp(lum + (b - lum) * satFactor, 0, 255)
+    ];
+  };
+
+  const subj = new Uint8ClampedArray(N * 3);
   for (let i = 0, p = 0; i < srcData.length; i += 4, p += 3) {
     let r = toneLut[srcData[i]] * relight.gainR;
     let g = toneLut[srcData[i + 1]] * relight.gainG;
     let b = toneLut[srcData[i + 2]] * relight.gainB;
 
-    // Contrast & Brightness
     r = (r - 128) * contrastFactor + 128 + brightOffset + warmth;
     g = (g - 128) * contrastFactor + 128 + brightOffset + warmth * 0.25;
     b = (b - 128) * contrastFactor + 128 + brightOffset - warmth * 0.8;
 
-    // Saturation
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
     r = lum + (r - lum) * satFactor;
     g = lum + (g - lum) * satFactor;
@@ -1159,13 +2080,16 @@ export function renderStudioPhotoCanvas(sourceCanvas, maskFloat, options = {}) {
     work = smoothed;
   }
 
-  // Step 3: Gentle unsharp mask for crisp studio eyes & clothes
+  // Step 3: Gentle unsharp mask for crisp studio eyes & clothes (masked away from alpha edge to avoid sharpening BG halos!)
   if (sharpAmt > 0.02) {
     const sharpened = new Uint8ClampedArray(work);
     const k = sharpAmt * 0.58;
     for (let y = 1; y < H - 1; y++) {
+      const row = y * W;
       for (let x = 1; x < W - 1; x++) {
-        const p = (y * W + x) * 3;
+        const idx = row + x;
+        if (alphaBuf && alphaBuf[idx] < 0.92) continue;
+        const p = idx * 3;
         for (let c = 0; c < 3; c++) {
           const center = work[p + c];
           const avg = (
@@ -1181,8 +2105,35 @@ export function renderStudioPhotoCanvas(sourceCanvas, maskFloat, options = {}) {
     work = sharpened;
   }
 
-  // Step 4: Composite subject over chosen background with Foreground Edge Color Decontamination
-  // (eliminates pink/white window backlight fringe around hair, ears, and collar!)
+  // Pre-flag 1-2px solid outer rim pixels for ambient color-spill suppression (kills royal-blue / pink curtain bounce light!)
+  const cleanAmt = clamp(haloCleanup === null || haloCleanup === undefined || Number.isNaN(Number(haloCleanup)) ? 0.85 : Number(haloCleanup), 0, 1);
+  let isOuterRim = null;
+  let globalBgMapped = null;
+  if (alphaBuf && cleanAmt > 0.02) {
+    const resolvedMeta = bgMeta || analyzeBorderBackground(srcData, alphaBuf, W, H);
+    globalBgMapped = mapColor(resolvedMeta.r, resolvedMeta.g, resolvedMeta.b);
+    isOuterRim = new Uint8Array(N);
+    for (let y = 0; y < H; y++) {
+      const row = y * W;
+      for (let x = 0; x < W; x++) {
+        const k = row + x;
+        if (alphaBuf[k] < 0.90) continue;
+        // Check 2px cross/diagonal for nearby transparent background
+        const nearBg =
+          (x >= 1 && alphaBuf[k - 1] < 0.45) ||
+          (x + 1 < W && alphaBuf[k + 1] < 0.45) ||
+          (y >= 1 && alphaBuf[k - W] < 0.45) ||
+          (y + 1 < H && alphaBuf[k + W] < 0.45) ||
+          (x >= 2 && alphaBuf[k - 2] < 0.22) ||
+          (x + 2 < W && alphaBuf[k + 2] < 0.22) ||
+          (y >= 2 && alphaBuf[k - 2 * W] < 0.22) ||
+          (y + 2 < H && alphaBuf[k + 2 * W] < 0.22);
+        if (nearBg) isOuterRim[k] = 1;
+      }
+    }
+  }
+
+  // Step 4: Composite subject over chosen background with Alpha-Unmixing Foreground Decontamination & Despill
   const outCanvas = document.createElement('canvas');
   outCanvas.width = W;
   outCanvas.height = H;
@@ -1192,44 +2143,150 @@ export function renderStudioPhotoCanvas(sourceCanvas, maskFloat, options = {}) {
   const bgRgb = hexToRgb(bgColor);
 
   for (let y = 0; y < H; y++) {
+    const row = y * W;
     for (let x = 0; x < W; x++) {
-      const k = y * W + x;
+      const k = row + x;
       const p3 = k * 3;
       const p4 = k * 4;
       const a = alphaBuf ? alphaBuf[k] : 1.0;
+
+      // Fast path for pure background pixels
+      if (alphaBuf && a <= 0.015) {
+        if (!bgRgb) {
+          out[p4] = 0; out[p4 + 1] = 0; out[p4 + 2] = 0; out[p4 + 3] = 0;
+        } else {
+          let br = bgRgb.r, bg = bgRgb.g, bb = bgRgb.b;
+          if (studioGradient && !(br > 245 && bg > 245 && bb > 245)) {
+            const nx = (x / W - 0.5) * 1.4;
+            const ny = (y / H - 0.38) * 1.4;
+            const shade = 1.07 - Math.min(1.2, Math.hypot(nx, ny)) * 0.14;
+            br = clamp(br * shade, 0, 255);
+            bg = clamp(bg * shade, 0, 255);
+            bb = clamp(bb * shade, 0, 255);
+          }
+          out[p4] = Math.round(br);
+          out[p4 + 1] = Math.round(bg);
+          out[p4 + 2] = Math.round(bb);
+          out[p4 + 3] = 255;
+        }
+        continue;
+      }
 
       let fr = work[p3];
       let fg = work[p3 + 1];
       let fb = work[p3 + 2];
 
-      // Edge decontamination on semi-transparent boundary pixels (0.04 < a < 0.94):
-      // Sample nearby solid interior foreground pixels so backlit curtain color doesn't form a halo!
-      if (alphaBuf && a > 0.04 && a < 0.94) {
-        let sr = 0, sg = 0, sb = 0, sw = 0;
-        const rad = 4;
-        for (let dy = -rad; dy <= rad; dy += 2) {
+      const inSemiBand = alphaBuf && cleanAmt > 0.02 && a > 0.015 && a < 0.99;
+      const inRimDespill = isOuterRim && isOuterRim[k] === 1;
+
+      if (inSemiBand || inRimDespill) {
+        // 1. Estimate local original background color B in the exact same post-relight space (`work`)
+        let lbr = 0, lbg = 0, lbb = 0, lbw = 0;
+        const radBg = 8;
+        for (let dy = -radBg; dy <= radBg; dy += 2) {
           const ny = y + dy;
           if (ny < 0 || ny >= H) continue;
-          const nRow = ny * W;
-          for (let dx = -rad; dx <= rad; dx += 2) {
+          const nr = ny * W;
+          for (let dx = -radBg; dx <= radBg; dx += 2) {
             const nx = x + dx;
             if (nx < 0 || nx >= W) continue;
-            const nk = nRow + nx;
-            const na = alphaBuf[nk];
-            if (na >= 0.94) {
+            const nk = nr + nx;
+            if (alphaBuf[nk] <= 0.04) {
               const np3 = nk * 3;
-              sr += work[np3];
-              sg += work[np3 + 1];
-              sb += work[np3 + 2];
-              sw++;
+              const w = 1 / (dx * dx + dy * dy + 1);
+              lbr += work[np3] * w;
+              lbg += work[np3 + 1] * w;
+              lbb += work[np3 + 2] * w;
+              lbw += w;
             }
           }
         }
-        if (sw > 0) {
-          const deconW = clamp((0.94 - a) / 0.65, 0, 0.85);
-          fr = fr * (1 - deconW) + (sr / sw) * deconW;
-          fg = fg * (1 - deconW) + (sg / sw) * deconW;
-          fb = fb * (1 - deconW) + (sb / sw) * deconW;
+        const brOrig = lbw > 0 ? lbr / lbw : globalBgMapped[0];
+        const bgOrig = lbw > 0 ? lbg / lbw : globalBgMapped[1];
+        const bbOrig = lbw > 0 ? lbb / lbw : globalBgMapped[2];
+
+        // 2. Estimate nearest clean solid interior foreground color F_near (prefer non-rim pixels far from B!)
+        let sfr = 0, sfg = 0, sfb = 0, sfw = 0;
+        const radFg = 6;
+        for (let dy = -radFg; dy <= radFg; dy += 1) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= H) continue;
+          const nr = ny * W;
+          for (let dx = -radFg; dx <= radFg; dx += 1) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = x + dx;
+            if (nx < 0 || nx >= W) continue;
+            const d2 = dx * dx + dy * dy;
+            if (d2 > 38) continue;
+            const nk = nr + nx;
+            const na = alphaBuf[nk];
+            if (na >= 0.96) {
+              const np3 = nk * 3;
+              const nrC = work[np3], ngC = work[np3 + 1], nbC = work[np3 + 2];
+              const rimPenalty = isOuterRim && isOuterRim[nk] ? 0.18 : 1.0;
+              const bgDist = Math.hypot(nrC - brOrig, ngC - bgOrig, nbC - bbOrig);
+              const sepWeight = bgDist < 24 ? 0.25 : 1.0;
+              const w = (rimPenalty * sepWeight) / (d2 + 0.5);
+              sfr += nrC * w;
+              sfg += ngC * w;
+              sfb += nbC * w;
+              sfw += w;
+            }
+          }
+        }
+
+        if (inSemiBand) {
+          // Use the larger of post-choke `a` and pre-choke physical `maskFloat[k]` so unmixing never over-subtracts when Edge Trim (Choke) > 0!
+          const ua = maskFloat ? clamp(Math.max(a, maskFloat[k]), 0.01, 0.99) : a;
+          if (ua >= 0.30 && (lbw > 0 || globalBgMapped)) {
+            // Exact Porter-Duff inverse alpha unmixing: F = (C - (1 - ua) * B) / ua
+            let uR = clamp((fr - (1 - ua) * brOrig) / ua, 0, 255);
+            let uG = clamp((fg - (1 - ua) * bgOrig) / ua, 0, 255);
+            let uB = clamp((fb - (1 - ua) * bbOrig) / ua, 0, 255);
+
+            if (sfw > 0) {
+              const nfr = sfr / sfw;
+              const nfg = sfg / sfw;
+              const nfb = sfb / sfw;
+              // Guard against extreme overshoot noise near bright backlit windows
+              uR = clamp(uR, nfr - 75, nfr + 75);
+              uG = clamp(uG, nfg - 75, nfg + 75);
+              uB = clamp(uB, nfb - 75, nfb + 75);
+              // Smoothly anchor fainter hair tips (ua: 0.76 -> 0.30) toward clean interior hair/collar color
+              const anchor = clamp((0.76 - ua) / 0.52, 0, 0.80);
+              uR = uR * (1 - anchor) + nfr * anchor;
+              uG = uG * (1 - anchor) + nfg * anchor;
+              uB = uB * (1 - anchor) + nfb * anchor;
+            }
+            const mix = cleanAmt * clamp((0.99 - a) / 0.18, 0.25, 1.0);
+            fr = fr * (1 - mix) + uR * mix;
+            fg = fg * (1 - mix) + uG * mix;
+            fb = fb * (1 - mix) + uB * mix;
+          } else if (sfw > 0) {
+            // Very soft hair tips (0.015 < ua < 0.30): inherit pure nearest interior hair color (zero curtain/blue halo!)
+            const mix = cleanAmt * 0.95;
+            fr = fr * (1 - mix) + (sfr / sfw) * mix;
+            fg = fg * (1 - mix) + (sfg / sfw) * mix;
+            fb = fb * (1 - mix) + (sfb / sfw) * mix;
+          }
+        } else if (inRimDespill && sfw > 0) {
+          // Outer 1-2px opaque rim: suppress blue/pink/white ambient bounce light along (B - F_near) axis
+          const nfr = sfr / sfw;
+          const nfg = sfg / sfw;
+          const nfb = sfb / sfw;
+          const bfR = brOrig - nfr;
+          const bfG = bgOrig - nfg;
+          const bfB = bbOrig - nfb;
+          const bf2 = bfR * bfR + bfG * bfG + bfB * bfB;
+          if (bf2 > 2800) {
+            const proj = ((fr - nfr) * bfR + (fg - nfg) * bfG + (fb - nfb) * bfB) / bf2;
+            if (proj > 0.14 && proj < 0.94) {
+              const pull = clamp(proj * 0.46 * cleanAmt, 0, 0.44);
+              fr = clamp(fr - pull * bfR, 0, 255);
+              fg = clamp(fg - pull * bfG, 0, 255);
+              fb = clamp(fb - pull * bfB, 0, 255);
+            }
+          }
         }
       }
 
@@ -1237,26 +2294,31 @@ export function renderStudioPhotoCanvas(sourceCanvas, maskFloat, options = {}) {
         out[p4] = Math.round(fr);
         out[p4 + 1] = Math.round(fg);
         out[p4 + 2] = Math.round(fb);
-        out[p4 + 3] = Math.round(a * 255);
+        out[p4 + 3] = Math.round(clamp(a, 0, 1) * 255);
       } else {
-        let br = bgRgb.r;
-        let bg = bgRgb.g;
-        let bb = bgRgb.b;
-        if (studioGradient && !(br > 245 && bg > 245 && bb > 245)) {
-          const nx = (x / W - 0.5) * 1.4;
-          const ny = (y / H - 0.38) * 1.4;
-          const dist = Math.min(1.2, Math.hypot(nx, ny));
-          const shade = 1.07 - dist * 0.14;
-          br = clamp(br * shade, 0, 255);
-          bg = clamp(bg * shade, 0, 255);
-          bb = clamp(bb * shade, 0, 255);
+        const effA = a >= 0.985 ? 1 : a;
+        if (effA === 1) {
+          out[p4] = Math.round(fr);
+          out[p4 + 1] = Math.round(fg);
+          out[p4 + 2] = Math.round(fb);
+          out[p4 + 3] = 255;
+        } else {
+          let br = bgRgb.r;
+          let bg = bgRgb.g;
+          let bb = bgRgb.b;
+          if (studioGradient && !(br > 245 && bg > 245 && bb > 245)) {
+            const nx = (x / W - 0.5) * 1.4;
+            const ny = (y / H - 0.38) * 1.4;
+            const shade = 1.07 - Math.min(1.2, Math.hypot(nx, ny)) * 0.14;
+            br = clamp(br * shade, 0, 255);
+            bg = clamp(bg * shade, 0, 255);
+            bb = clamp(bb * shade, 0, 255);
+          }
+          out[p4] = Math.round(fr * effA + br * (1 - effA));
+          out[p4 + 1] = Math.round(fg * effA + bg * (1 - effA));
+          out[p4 + 2] = Math.round(fb * effA + bb * (1 - effA));
+          out[p4 + 3] = 255;
         }
-
-        const effA = a > 0.96 ? 1 : a < 0.04 ? 0 : a;
-        out[p4] = Math.round(fr * effA + br * (1 - effA));
-        out[p4 + 1] = Math.round(fg * effA + bg * (1 - effA));
-        out[p4 + 2] = Math.round(fb * effA + bb * (1 - effA));
-        out[p4 + 3] = 255;
       }
     }
   }

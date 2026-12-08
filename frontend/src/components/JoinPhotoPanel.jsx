@@ -92,8 +92,8 @@ export default function JoinPhotoPanel({ onJointCanvasReady, onAddJointRowToShee
     setBgStatusMsg(`Removing background for ${side === 'left' ? 'Photo 1 (Left)' : 'Photo 2 (Right)'}...`);
     try {
       const seg = await generatePortraitMask(slot.sourceCanvas, (msg) => setBgStatusMsg(msg));
-      setter((prev) => ({ ...prev, maskFloat: seg.mask, removeBg: true, bgRemoving: false }));
-      showToast(`${side === 'left' ? 'Photo 1' : 'Photo 2'}: Background removed cleanly!`);
+      setter((prev) => ({ ...prev, maskFloat: seg.mask, bgMeta: seg.bgMeta || null, removeBg: true, bgRemoving: false }));
+      showToast(`${side === 'left' ? 'Photo 1' : 'Photo 2'}: Background removed (${seg.engineLabel || 'HD AI'})!`);
     } catch (err) {
       setter((prev) => ({ ...prev, bgRemoving: false }));
       alert(`Background removal failed: ${err.message}`);
@@ -120,14 +120,17 @@ export default function JoinPhotoPanel({ onJointCanvasReady, onAddJointRowToShee
         bgColor: left.removeBg ? 'transparent' : bgColor,
         studioGradient: false,
         autoStudioRelight: left.autoBrightness,
-        maskThreshold: 0.52,
-        edgeFeather: 1,
+        maskThreshold: 0.50,
+        edgeFeather: 0,
+        edgeChoke: 0.25,
+        haloCleanup: 0.85,
+        bgMeta: left.bgMeta || null,
         enhance: left.enhance || ZERO_ENHANCE
       });
       setLeftRendered(out);
     }, 25);
     return () => clearTimeout(t);
-  }, [left.sourceCanvas, left.maskFloat, left.removeBg, left.autoBrightness, left.enhance, bgColor]);
+  }, [left.sourceCanvas, left.maskFloat, left.bgMeta, left.removeBg, left.autoBrightness, left.enhance, bgColor]);
 
   // Render Right person studio canvas
   useEffect(() => {
@@ -141,14 +144,17 @@ export default function JoinPhotoPanel({ onJointCanvasReady, onAddJointRowToShee
         bgColor: right.removeBg ? 'transparent' : bgColor,
         studioGradient: false,
         autoStudioRelight: right.autoBrightness,
-        maskThreshold: 0.52,
-        edgeFeather: 1,
+        maskThreshold: 0.50,
+        edgeFeather: 0,
+        edgeChoke: 0.25,
+        haloCleanup: 0.85,
+        bgMeta: right.bgMeta || null,
         enhance: right.enhance || ZERO_ENHANCE
       });
       setRightRendered(out);
     }, 25);
     return () => clearTimeout(t);
-  }, [right.sourceCanvas, right.maskFloat, right.removeBg, right.autoBrightness, right.enhance, bgColor]);
+  }, [right.sourceCanvas, right.maskFloat, right.bgMeta, right.removeBg, right.autoBrightness, right.enhance, bgColor]);
 
   // Beauty & Light helpers supporting BOTH Single (Left or Right) and Double (Both Photos Together!)
   const activeBeautyEnhance = beautyMode === 'single' && singleSide === 'right' ? right.enhance : left.enhance;

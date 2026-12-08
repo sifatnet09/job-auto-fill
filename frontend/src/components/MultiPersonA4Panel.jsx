@@ -35,8 +35,11 @@ function rebuildPersonCanvas(person) {
     bgColor: person.bgColor || '#1005F9',
     studioGradient: false,
     autoStudioRelight: Boolean(person.autoBrightness),
-    maskThreshold: 0.52,
-    edgeFeather: 1,
+    maskThreshold: 0.50,
+    edgeFeather: 0,
+    edgeChoke: 0.25,
+    haloCleanup: 0.85,
+    bgMeta: person.bgMeta || null,
     enhance: person.autoBrightness ? AUTO_STUDIO_ENHANCE : ZERO_ENHANCE
   });
   const sizeCfg = getCropOutputDimensions(person.sizeId || 'bd_passport', person.widthMm || 38.1, person.heightMm || 48.26);
@@ -135,8 +138,8 @@ export default function MultiPersonA4Panel({
     setBusyMsg(`Removing background for ${row.label}...`);
     try {
       const seg = await generatePortraitMask(row.sourceCanvas, (m) => setBusyMsg(`${row.label}: ${m}`));
-      updatePerson(row.id, { maskFloat: seg.mask, removeBg: true, _needsRebuild: true });
-      showToast(`${row.label}: Background removed cleanly!`);
+      updatePerson(row.id, { maskFloat: seg.mask, bgMeta: seg.bgMeta || null, removeBg: true, _needsRebuild: true });
+      showToast(`${row.label}: Background removed (${seg.engineLabel || 'HD AI'})!`);
     } catch (err) {
       alert(`BG Remove failed for ${row.label}: ${err.message}`);
     } finally {

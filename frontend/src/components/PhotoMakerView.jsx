@@ -6,10 +6,13 @@ import MultiPersonA4Panel from './MultiPersonA4Panel.jsx';
 import {
   PHOTO_SIZE_PRESETS,
   BG_COLOR_PRESETS,
+  BG_QUALITY_PRESETS,
   PAPER_PRESETS,
   AUTO_STUDIO_ENHANCE,
   loadPhotoToCanvas,
   generatePortraitMask,
+  applySoftBrushSegment,
+  applyMagicEraseFlood,
   renderStudioPhotoCanvas,
   getCropOutputDimensions,
   renderCroppedPhotoCanvas,
@@ -49,10 +52,14 @@ export default function PhotoMakerView({ showToast }) {
   const [dragOver, setDragOver] = useState(false);
 
   const [sourceCanvas, setSourceCanvas] = useState(null);
+  const [originalPreviewUrl, setOriginalPreviewUrl] = useState('');
   const [maskFloat, setMaskFloat] = useState(null);
   const [originalMaskFloat, setOriginalMaskFloat] = useState(null);
+  const [bgMeta, setBgMeta] = useState(null);
   const [maskVersion, setMaskVersion] = useState(0);
   const [bgEngineLabel, setBgEngineLabel] = useState('');
+  const [bgQuality, setBgQuality] = useState('hd'); // 'hd' (isnet_fp16) | 'ultra' (isnet fp32) | 'fast' (isnet_quint8)
+  const [maskQualityUsed, setMaskQualityUsed] = useState('');
   const [processingMsg, setProcessingMsg] = useState('');
 
   // ---- 3. Studio Processing Controls ----
@@ -62,14 +69,21 @@ export default function PhotoMakerView({ showToast }) {
   const [bgColor, setBgColor] = useState('#1005F9');
   const [studioGradient, setStudioGradient] = useState(false);
   const [autoStudioRelight, setAutoStudioRelight] = useState(false);
-  const [maskThreshold, setMaskThreshold] = useState(0.52);
-  const [edgeFeather, setEdgeFeather] = useState(1);
+  const [maskThreshold, setMaskThreshold] = useState(0.50);
+  const [edgeFeather, setEdgeFeather] = useState(0);
+  const [edgeChoke, setEdgeChoke] = useState(0.25);
+  const [haloCleanup, setHaloCleanup] = useState(0.85);
   const [enhance, setEnhance] = useState({ brightness: 0, contrast: 0, saturation: 0, warmth: 0, skinSmooth: 0, sharpness: 0 });
 
-  // Brush & Fast GPU Photo Crop mode
-  const [brushMode, setBrushMode] = useState('crop'); // 'crop' | 'erase' | 'restore'
+  // Brush, Magic Erase, Compare & Fast GPU Photo Crop mode
+  const [brushMode, setBrushMode] = useState('crop'); // 'crop' | 'erase' | 'restore' | 'magic'
   const [showCropTools, setShowCropTools] = useState(false);
   const [brushSize, setBrushSize] = useState(26);
+  const [brushHardness, setBrushHardness] = useState(0.62);
+  const [magicTolerance, setMagicTolerance] = useState(32);
+  const [showCompareOriginal, setShowCompareOriginal] = useState(false);
+  const maskUndoStackRef = useRef([]);
+  const [undoCount, setUndoCount] = useState(0);
 
   // ---- 4. Fast GPU Photo Crop & Output Size (Default 1.5 × 1.9 in, zero auto-crop on upload!) ----
   const [sizePresetId, setSizePresetId] = useState('bd_passport');
@@ -182,20 +196,30 @@ export default function PhotoMakerView({ showToast }) {
         const canvas = await loadPhotoToCanvas(source, 1400);
 
         setSourceCanvas(canvas);
+        setOriginalPreviewUrl(canvas.toDataURL('image/jpeg', 0.90));
         setZoom(1.0);
         setPanX(0);
         setPanY(0);
         setRotationDeg(0);
         setFlipX(false);
         setBrushMode('crop');
+        setShowCompareOriginal(false);
         // Do NOT auto-remove background on upload — only remove BG when the user clicks "BG Remove"!
         setMaskFloat(null);
         setOriginalMaskFloat(null);
+        setBgMeta(null);
+        setMaskQualityUsed('');
+        maskUndoStackRef.current = [];
+        setUndoCount(0);
         setMaskVersion((v) => v + 1);
         setBgEngineLabel('');
         setRemoveBg(false);
 
         setAutoStudioRelight(false);
+        setMaskThreshold(0.50);
+        setEdgeFeather(0);
+        setEdgeChoke(0.25);
+        setHaloCleanup(0.85);
         setEnhance({ brightness: 0, contrast: 0, saturation: 0, warmth: 0, skinSmooth: 0, sharpness: 0 });
 
         showToast(`${originLabel} loaded! Click "BG Remove" if you want to remove the background.`);
@@ -208,6 +232,44 @@ export default function PhotoMakerView({ showToast }) {
     [showToast]
   );
 
+  // Runs AI portrait background removal with the selected quality ('hd' | 'ultra' | 'fast')
+  const runAiBgRemove = useCallback(
+    async (qualityOverride = null) => {
+      if (!sourceCanvas || bgRemoving) return;
+      const targetQuality = qualityOverride || bgQuality;
+      setBgRemoving(true);
+      setProcessingMsg('Preparing HD AI background removal...');
+      try {
+        const seg = await generatePortraitMask(sourceCanvas, (msg) => setProcessingMsg(msg), {
+          quality: targetQuality
+        });
+        setMaskFloat(seg.mask);
+        setOriginalMaskFloat(new Float32Array(seg.mask));
+        setBgMeta(seg.bgMeta || null);
+        setMaskQualityUsed(targetQuality);
+        maskUndoStackRef.current = [];
+        setUndoCount(0);
+        setMaskVersion((v) => v + 1);
+        setBgEngineLabel(
+          seg.engineLabel ||
+            (seg.engine?.startsWith('isnet')
+              ? 'HD AI (ISNet)'
+              : seg.engine === 'mediapipe-ai'
+                ? 'AI Portrait Cutout'
+                : 'Offline Studio Matting')
+        );
+        setRemoveBg(true);
+        showToast(`Background removed cleanly (${seg.engineLabel || 'HD AI'})!`);
+      } catch (err) {
+        alert(`Background removal failed: ${err.message}`);
+      } finally {
+        setBgRemoving(false);
+        setProcessingMsg('');
+      }
+    },
+    [sourceCanvas, bgRemoving, bgQuality, showToast]
+  );
+
   // Manual on-demand BG Remove button handler — ONLY runs when user clicks "BG Remove"!
   const handleToggleBgRemove = async () => {
     if (!sourceCanvas || bgRemoving) return;
@@ -215,40 +277,47 @@ export default function PhotoMakerView({ showToast }) {
     if (removeBg) {
       setRemoveBg(false);
       setBrushMode('crop');
+      setShowCompareOriginal(false);
       showToast('Original background restored.');
       return;
     }
 
-    // If mask was already generated for this photo, toggle it back ON instantly!
-    if (maskFloat) {
+    // If mask was already generated with the current quality for this photo, toggle it back ON instantly!
+    if (maskFloat && maskQualityUsed === bgQuality) {
       setRemoveBg(true);
       showToast('Background removed!');
       return;
     }
 
-    setBgRemoving(true);
-    setProcessingMsg('Removing background...');
-    try {
-      const seg = await generatePortraitMask(sourceCanvas, (msg) => setProcessingMsg(msg));
-      setMaskFloat(seg.mask);
-      setOriginalMaskFloat(new Float32Array(seg.mask));
-      setMaskVersion((v) => v + 1);
-      setBgEngineLabel(
-        seg.engine === 'isnet-hd-ai'
-          ? 'HD AI Cutout (ISNet)'
-          : seg.engine === 'mediapipe-ai'
-            ? 'AI Portrait Cutout'
-            : 'Studio Matting'
-      );
-      setRemoveBg(true);
-      showToast('Background removed cleanly!');
-    } catch (err) {
-      alert(`Background removal failed: ${err.message}`);
-    } finally {
-      setBgRemoving(false);
-      setProcessingMsg('');
-    }
+    await runAiBgRemove(bgQuality);
   };
+
+  // Undo last manual mask brush / Magic Erase edit (also wired to Ctrl+Z!)
+  const handleUndoMask = useCallback(() => {
+    const stack = maskUndoStackRef.current;
+    if (!stack.length) return;
+    const prev = stack.pop();
+    setUndoCount(stack.length);
+    setMaskFloat(prev);
+    setMaskVersion((v) => v + 1);
+    showToast('Undid last mask edit.');
+  }, [showToast]);
+
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
+        if (removeBg && maskUndoStackRef.current.length > 0 && studioMode === 'single') {
+          const tag = (e.target?.tagName || '').toLowerCase();
+          if (tag !== 'input' && tag !== 'textarea') {
+            e.preventDefault();
+            handleUndoMask();
+          }
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [removeBg, studioMode, handleUndoMask]);
 
   // Poll mobile QR relay every 2.2s while QR is active
   useEffect(() => {
@@ -348,14 +417,17 @@ export default function PhotoMakerView({ showToast }) {
         autoStudioRelight,
         maskThreshold,
         edgeFeather,
+        edgeChoke,
+        haloCleanup,
+        bgMeta,
         enhance
       });
       setProcessedCanvas(out);
       setProcessedDims({ w: out.width || 1, h: out.height || 1 });
-      setProcessedPreviewUrl(out.toDataURL(bgColor === 'transparent' ? 'image/png' : 'image/jpeg', 0.90));
+      setProcessedPreviewUrl(out.toDataURL(bgColor === 'transparent' ? 'image/png' : 'image/jpeg', 0.92));
     }, 30);
     return () => clearTimeout(t);
-  }, [sourceCanvas, maskFloat, maskVersion, removeBg, bgColor, studioGradient, autoStudioRelight, maskThreshold, edgeFeather, enhance]);
+  }, [sourceCanvas, maskFloat, bgMeta, maskVersion, removeBg, bgColor, studioGradient, autoStudioRelight, maskThreshold, edgeFeather, edgeChoke, haloCleanup, enhance]);
 
   // Helper to immediately render exact 300 DPI cropped canvas on demand (for Single Photo / Add to A4 Sheet)
   const ensureFreshCroppedCanvas = useCallback(() => {
@@ -678,9 +750,9 @@ export default function PhotoMakerView({ showToast }) {
     showToast('Multi-row sheet queue cleared!');
   };
 
-  // Manual Mask Refine Brush stroke mapper (converts viewport pointer coords -> source image mask coords)
-  const applyBrushAtPointer = (clientX, clientY) => {
-    if (!sourceCanvas || !maskFloat || !cropStageRef.current) return;
+  // Maps viewport pointer coords -> exact floating-point source image coordinates
+  const clientToSourceCoords = (clientX, clientY) => {
+    if (!sourceCanvas || !cropStageRef.current) return null;
     const rect = cropStageRef.current.getBoundingClientRect();
     const vx = (clientX - rect.left) / rect.width;
     const vy = (clientY - rect.top) / rect.height;
@@ -703,38 +775,65 @@ export default function PhotoMakerView({ showToast }) {
     }
     if (flipX) dx = -dx;
 
-    const sx = Math.round(((dx + drawW / 2) / drawW) * sourceCanvas.width);
-    const sy = Math.round(((dy + drawH / 2) / drawH) * sourceCanvas.height);
-    const radiusSrc = Math.max(4, Math.round((brushSize / rect.width) * (widthPx / (baseScale * zoom))));
-    const val = brushMode === 'erase' ? 0.0 : 1.0;
+    const sx = ((dx + drawW / 2) / drawW) * sourceCanvas.width;
+    const sy = ((dy + drawH / 2) / drawH) * sourceCanvas.height;
+    const radiusSrc = Math.max(3, (brushSize / rect.width) * (widthPx / (baseScale * zoom)));
+    return { sx, sy, radiusSrc };
+  };
 
-    const W = sourceCanvas.width;
-    const H = sourceCanvas.height;
-    const r2 = radiusSrc * radiusSrc;
-    const y0 = Math.max(0, sy - radiusSrc);
-    const y1 = Math.min(H - 1, sy + radiusSrc);
-    const x0 = Math.max(0, sx - radiusSrc);
-    const x1 = Math.min(W - 1, sx + radiusSrc);
-    for (let y = y0; y <= y1; y++) {
-      const row = y * W;
-      const ddy = y - sy;
-      for (let x = x0; x <= x1; x++) {
-        const ddx = x - sx;
-        if (ddx * ddx + ddy * ddy <= r2) {
-          maskFloat[row + x] = val;
-        }
-      }
-    }
+  const pushMaskUndoSnapshot = () => {
+    if (!maskFloat) return;
+    const stack = maskUndoStackRef.current;
+    stack.push(new Float32Array(maskFloat));
+    if (stack.length > 15) stack.shift();
+    setUndoCount(stack.length);
+  };
+
+  // Continuous soft-feathered brush stroke (zero dotted gaps & zero jagged edges!)
+  const applyBrushSegment = (x0, y0, x1, y1, radiusSrc) => {
+    if (!sourceCanvas || !maskFloat) return;
+    applySoftBrushSegment(
+      maskFloat,
+      sourceCanvas.width,
+      sourceCanvas.height,
+      x0,
+      y0,
+      x1,
+      y1,
+      radiusSrc,
+      brushMode === 'erase' ? 'erase' : 'restore',
+      brushHardness
+    );
     setMaskVersion((v) => v + 1);
   };
 
-  // Butter-smooth 60 FPS GPU pan/zoom handlers (updates CSS transform only; canvas syncs after drag!)
+  // Butter-smooth 60 FPS GPU pan/zoom + Soft Brush + 1-Click Magic Erase handlers
   const handleStagePointerDown = (e) => {
     if (!sourceCanvas) return;
     e.currentTarget.setPointerCapture?.(e.pointerId);
-    if (brushMode === 'erase' || brushMode === 'restore') {
-      dragStateRef.current = { mode: 'brush' };
-      applyBrushAtPointer(e.clientX, e.clientY);
+    if (brushMode === 'magic' && maskFloat && removeBg) {
+      const pt = clientToSourceCoords(e.clientX, e.clientY);
+      if (!pt) return;
+      pushMaskUndoSnapshot();
+      const changed = applyMagicEraseFlood(maskFloat, sourceCanvas, pt.sx, pt.sy, {
+        tolerance: magicTolerance,
+        mode: 'erase'
+      });
+      if (changed > 0) {
+        setMaskVersion((v) => v + 1);
+        showToast(`Magic Erase removed ${changed.toLocaleString()} px cleanly! (Ctrl+Z to undo)`);
+      } else {
+        maskUndoStackRef.current.pop();
+        setUndoCount(maskUndoStackRef.current.length);
+      }
+      return;
+    }
+    if ((brushMode === 'erase' || brushMode === 'restore') && maskFloat && removeBg) {
+      const pt = clientToSourceCoords(e.clientX, e.clientY);
+      if (!pt) return;
+      pushMaskUndoSnapshot();
+      dragStateRef.current = { mode: 'brush', lastX: pt.sx, lastY: pt.sy };
+      applyBrushSegment(pt.sx, pt.sy, pt.sx, pt.sy, pt.radiusSrc);
     } else if (showCropTools || brushMode === 'crop') {
       dragStateRef.current = {
         mode: 'pan',
@@ -749,7 +848,11 @@ export default function PhotoMakerView({ showToast }) {
   const handleStagePointerMove = (e) => {
     if (!dragStateRef.current || !cropStageRef.current) return;
     if (dragStateRef.current.mode === 'brush') {
-      applyBrushAtPointer(e.clientX, e.clientY);
+      const pt = clientToSourceCoords(e.clientX, e.clientY);
+      if (!pt) return;
+      applyBrushSegment(dragStateRef.current.lastX, dragStateRef.current.lastY, pt.sx, pt.sy, pt.radiusSrc);
+      dragStateRef.current.lastX = pt.sx;
+      dragStateRef.current.lastY = pt.sy;
       return;
     }
     const rect = cropStageRef.current.getBoundingClientRect();
@@ -882,8 +985,14 @@ export default function PhotoMakerView({ showToast }) {
 
   const handleClearStudio = () => {
     setSourceCanvas(null);
+    setOriginalPreviewUrl('');
     setMaskFloat(null);
     setOriginalMaskFloat(null);
+    setBgMeta(null);
+    setMaskQualityUsed('');
+    maskUndoStackRef.current = [];
+    setUndoCount(0);
+    setShowCompareOriginal(false);
     setProcessedCanvas(null);
     croppedCanvasRef.current = null;
     setCroppedPreviewUrl('');
@@ -1204,19 +1313,42 @@ export default function PhotoMakerView({ showToast }) {
                     className={`btn btn-sm ${brushMode === 'erase' ? 'btn-primary' : 'btn-outline'}`}
                     onClick={() => setBrushMode((m) => (m === 'erase' ? 'crop' : 'erase'))}
                     disabled={!removeBg || !maskFloat}
-                    title="Brush over stray background spots to erase them"
+                    title="Soft brush over stray background spots to erase them"
                   >
                     <i className="fa-solid fa-eraser"></i> Erase BG
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${brushMode === 'magic' ? 'btn-primary' : 'btn-outline'}`}
+                    style={brushMode === 'magic' ? { background: '#7c3aed', borderColor: '#7c3aed' } : undefined}
+                    onClick={() => setBrushMode((m) => (m === 'magic' ? 'crop' : 'magic'))}
+                    disabled={!removeBg || !maskFloat}
+                    title="1-Click Magic Erase: click any stray curtain or background color area to auto-erase it"
+                  >
+                    <i className="fa-solid fa-wand-magic-sparkles"></i> Magic Erase
                   </button>
                   <button
                     type="button"
                     className={`btn btn-sm ${brushMode === 'restore' ? 'btn-primary' : 'btn-outline'}`}
                     onClick={() => setBrushMode((m) => (m === 'restore' ? 'crop' : 'restore'))}
                     disabled={!removeBg || !maskFloat}
-                    title="Brush over missing edges to restore subject"
+                    title="Soft brush over missing hair/ear/shirt edges to restore subject"
                   >
                     <i className="fa-solid fa-paintbrush"></i> Restore
                   </button>
+                  {removeBg && originalPreviewUrl && (
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${showCompareOriginal ? 'btn-primary' : 'btn-outline'}`}
+                      onPointerDown={() => setShowCompareOriginal(true)}
+                      onPointerUp={() => setShowCompareOriginal(false)}
+                      onPointerLeave={() => setShowCompareOriginal(false)}
+                      onPointerCancel={() => setShowCompareOriginal(false)}
+                      title="Hold to compare with original photo"
+                    >
+                      <i className="fa-solid fa-eye"></i> {showCompareOriginal ? 'Original' : 'Compare'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn btn-sm btn-outline"
@@ -1227,15 +1359,63 @@ export default function PhotoMakerView({ showToast }) {
                   </button>
                 </div>
 
-                {(brushMode === 'erase' || brushMode === 'restore') && (
-                  <div className="pm-brush-bar">
-                    <span>Brush Size: <strong>{brushSize}px</strong></span>
-                    <input type="range" min={8} max={64} value={brushSize} onChange={(e) => setBrushSize(Number(e.target.value))} />
+                {(brushMode === 'erase' || brushMode === 'restore' || brushMode === 'magic') && (
+                  <div className="pm-brush-bar" style={{ flexWrap: 'wrap', gap: 10 }}>
+                    {brushMode === 'magic' ? (
+                      <>
+                        <span style={{ color: '#6d28d9', fontWeight: 600 }}>
+                          <i className="fa-solid fa-wand-magic-sparkles"></i> Click stray BG spot
+                        </span>
+                        <span>Tolerance: <strong>{magicTolerance}</strong></span>
+                        <input
+                          type="range"
+                          min={10}
+                          max={70}
+                          step={2}
+                          value={magicTolerance}
+                          onChange={(e) => setMagicTolerance(Number(e.target.value))}
+                          style={{ width: 110 }}
+                        />
+                      </>
+                    ) : (
+                      <>
+                        <span>Size: <strong>{brushSize}px</strong></span>
+                        <input
+                          type="range"
+                          min={6}
+                          max={64}
+                          value={brushSize}
+                          onChange={(e) => setBrushSize(Number(e.target.value))}
+                          style={{ width: 95 }}
+                        />
+                        <span>Softness: <strong>{Math.round((1 - brushHardness) * 100)}%</strong></span>
+                        <input
+                          type="range"
+                          min={0.15}
+                          max={0.95}
+                          step={0.05}
+                          value={brushHardness}
+                          onChange={(e) => setBrushHardness(Number(e.target.value))}
+                          style={{ width: 80 }}
+                          title="Lower = softer feathered edge for hair; higher = sharper brush"
+                        />
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline"
+                      disabled={undoCount === 0}
+                      onClick={handleUndoMask}
+                      title="Undo last stroke (Ctrl+Z)"
+                    >
+                      <i className="fa-solid fa-rotate-left"></i> Undo{undoCount > 0 ? ` (${undoCount})` : ''}
+                    </button>
                     <button
                       type="button"
                       className="btn btn-sm btn-outline"
                       onClick={() => {
                         if (originalMaskFloat) {
+                          pushMaskUndoSnapshot();
                           setMaskFloat(new Float32Array(originalMaskFloat));
                           setMaskVersion((v) => v + 1);
                           showToast('AI cutout mask restored!');
@@ -1250,10 +1430,10 @@ export default function PhotoMakerView({ showToast }) {
                 <div className="pm-crop-stage-wrap">
                   <div
                     ref={cropStageRef}
-                    className={`pm-crop-viewport ${brushMode === 'erase' || brushMode === 'restore' ? 'cursor-crosshair' : showCropTools ? 'cursor-grab' : ''}`}
+                    className={`pm-crop-viewport ${brushMode === 'erase' || brushMode === 'restore' || brushMode === 'magic' ? 'cursor-crosshair' : showCropTools ? 'cursor-grab' : ''}`}
                     style={{
                       aspectRatio: `${sizeConfig.widthMm} / ${sizeConfig.heightMm}`,
-                      backgroundColor: removeBg && bgColor !== 'transparent' ? bgColor : '#ffffff'
+                      backgroundColor: !showCompareOriginal && removeBg && bgColor !== 'transparent' ? bgColor : '#ffffff'
                     }}
                     onPointerDown={handleStagePointerDown}
                     onPointerMove={handleStagePointerMove}
@@ -1261,8 +1441,13 @@ export default function PhotoMakerView({ showToast }) {
                     onPointerCancel={handleStagePointerUp}
                     onWheel={handleStageWheel}
                   >
-                    {processedPreviewUrl && (
-                      <img src={processedPreviewUrl} alt="Studio Photo Preview" draggable={false} style={liveCropImgStyle} />
+                    {(showCompareOriginal ? originalPreviewUrl : processedPreviewUrl) && (
+                      <img
+                        src={showCompareOriginal ? originalPreviewUrl : processedPreviewUrl}
+                        alt={showCompareOriginal ? 'Original Photo Preview' : 'Studio Photo Preview'}
+                        draggable={false}
+                        style={liveCropImgStyle}
+                      />
                     )}
 
                     {/* Clean 3x3 Rule-of-Thirds Crop Grid shown ONLY when Photo Crop is active */}
@@ -1332,6 +1517,42 @@ export default function PhotoMakerView({ showToast }) {
                         <span>Studio Glow</span>
                       </label>
                     </div>
+                    <div style={{ marginTop: 10, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 700, color: '#475569' }}>AI Quality:</span>
+                      {BG_QUALITY_PRESETS.map((q) => (
+                        <button
+                          key={q.id}
+                          type="button"
+                          className={`btn btn-sm ${bgQuality === q.id ? 'btn-primary' : 'btn-outline'}`}
+                          style={{
+                            padding: '2px 8px',
+                            fontSize: 11,
+                            ...(bgQuality === q.id ? { background: '#0f766e', borderColor: '#0f766e' } : {})
+                          }}
+                          disabled={bgRemoving}
+                          onClick={() => {
+                            setBgQuality(q.id);
+                            if (removeBg && maskQualityUsed !== q.id) {
+                              runAiBgRemove(q.id);
+                            }
+                          }}
+                          title={q.desc}
+                        >
+                          {q.id === 'hd' ? 'HD (FP16)' : q.id === 'ultra' ? 'Ultra Max (FP32)' : 'Fast'}
+                        </button>
+                      ))}
+                      {removeBg && !bgRemoving && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-outline"
+                          style={{ padding: '2px 8px', fontSize: 11, marginLeft: 'auto' }}
+                          onClick={() => runAiBgRemove(bgQuality)}
+                          title="Re-run AI background removal with selected quality"
+                        >
+                          <i className="fa-solid fa-arrows-rotate"></i> Re-run
+                        </button>
+                      )}
+                    </div>
                     {processingMsg && bgRemoving && (
                       <div style={{ marginTop: 8, fontSize: 12, color: '#047857', fontWeight: 600 }}>
                         <i className="fa-solid fa-spinner fa-spin"></i> {processingMsg}
@@ -1340,6 +1561,12 @@ export default function PhotoMakerView({ showToast }) {
                     {!removeBg && !bgRemoving && (
                       <div style={{ marginTop: 8, fontSize: 11.5, color: '#64748b' }}>
                         Original background kept. Click <strong>BG Remove</strong> when you want to remove &amp; replace the background.
+                      </div>
+                    )}
+                    {removeBg && bgEngineLabel && !bgRemoving && (
+                      <div style={{ marginTop: 7, fontSize: 11, color: '#047857', fontWeight: 600 }}>
+                        <i className="fa-solid fa-circle-check"></i> Engine: {bgEngineLabel}
+                        {bgMeta?.isSolidBg ? ' • Solid studio BG detected (sub-pixel hair matte active)' : ''}
                       </div>
                     )}
 
@@ -1388,11 +1615,43 @@ export default function PhotoMakerView({ showToast }) {
 
                     <div className="pm-slider-group">
                       <label>
+                        <span>Edge Trim / Shrink (Choke)</span>
+                        <strong>{edgeChoke.toFixed(2)} px</strong>
+                      </label>
+                      <input type="range" min={0} max={3} step={0.25} value={edgeChoke} onChange={(e) => setEdgeChoke(Number(e.target.value))} disabled={!removeBg} />
+                    </div>
+
+                    <div className="pm-slider-group">
+                      <label>
+                        <span>Halo &amp; Color Spill Cleanup</span>
+                        <strong>{Math.round(haloCleanup * 100)}%</strong>
+                      </label>
+                      <input type="range" min={0} max={1} step={0.05} value={haloCleanup} onChange={(e) => setHaloCleanup(Number(e.target.value))} disabled={!removeBg} />
+                    </div>
+
+                    <div className="pm-slider-group">
+                      <label>
                         <span>Hair / Shoulder Edge Feather</span>
                         <strong>{edgeFeather} px</strong>
                       </label>
-                      <input type="range" min={0} max={5} step={1} value={edgeFeather} onChange={(e) => setEdgeFeather(Number(e.target.value))} disabled={!removeBg} />
+                      <input type="range" min={0} max={4} step={0.5} value={edgeFeather} onChange={(e) => setEdgeFeather(Number(e.target.value))} disabled={!removeBg} />
                     </div>
+
+                    {removeBg && (maskThreshold !== 0.50 || edgeChoke !== 0.25 || haloCleanup !== 0.85 || edgeFeather !== 0) && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-outline"
+                        style={{ marginTop: 6, width: '100%', fontSize: 11.5 }}
+                        onClick={() => {
+                          setMaskThreshold(0.50);
+                          setEdgeChoke(0.25);
+                          setHaloCleanup(0.85);
+                          setEdgeFeather(0);
+                        }}
+                      >
+                        <i className="fa-solid fa-rotate-left"></i> Reset Edge Sliders to Studio Default
+                      </button>
+                    )}
                   </div>
                 )}
 
