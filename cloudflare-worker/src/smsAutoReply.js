@@ -158,10 +158,11 @@ export function matchFaq(message, faq) {
 // ---------------------------------------------------------------------------
 export const NEED_OWNER = 'NEED_OWNER';
 
-function buildSystemPrompt(env, faq, saved = []) {
+function buildSystemPrompt(env, faq, saved = [], notes = []) {
   const b = businessInfo(env);
   const knowledge = faq.map((f) => `- ${f.id}: ${f.answer}`).join('\n');
   const learned = saved.slice(0, 80).map((s) => `- Q: ${s.question}\n  A: ${s.answer}`).join('\n');
+  const priceNotes = notes.map((n) => `[${n.label}]\n${n.text}`).join('\n\n').slice(0, 7000);
   return [
     `You are the SMS assistant for "${b.name}", a small shop in Bangladesh.`,
     'Reply to the customer in the SAME language they wrote in (Bangla, English or Banglish).',
@@ -175,11 +176,12 @@ function buildSystemPrompt(env, faq, saved = []) {
     `- Hours: ${b.hours}`,
     `- Services: ${b.services}`,
     knowledge,
-    learned ? '\nOwner-approved Q&A:\n' + learned : ''
+    learned ? '\nOwner-approved Q&A:\n' + learned : '',
+    priceNotes ? '\nOwner price list / info (taken from the owner\'s pictures - these prices are authoritative; when asked about a price, quote the exact price from here):\n' + priceNotes : ''
   ].join('\n');
 }
 
-export async function askOpenAI(message, env, faq, saved = []) {
+export async function askOpenAI(message, env, faq, saved = [], notes = []) {
   if (!env.OPENAI_API_KEY) return null;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 9000); // Twilio times out at ~15s
@@ -196,7 +198,7 @@ export async function askOpenAI(message, env, faq, saved = []) {
         temperature: 0.3,
         max_tokens: 160,
         messages: [
-          { role: 'system', content: buildSystemPrompt(env, faq, saved) },
+          { role: 'system', content: buildSystemPrompt(env, faq, saved, notes) },
           { role: 'user', content: String(message).slice(0, 500) }
         ]
       })
@@ -261,13 +263,13 @@ function twiml(message) {
 const DATA_KEY = 'sms/data.json';
 
 export async function loadSmsData(env) {
-  const empty = { faq: [], pending: [], log: [] };
+  const empty = { faq: [], pending: [], log: [], notes: [] };
   if (!env.STORAGE_BUCKET) return empty;
   try {
     const obj = await env.STORAGE_BUCKET.get(DATA_KEY);
     if (!obj) return empty;
     const d = await obj.json();
-    return { faq: d.faq || [], pending: d.pending || [], log: d.log || [] };
+    return { faq: d.faq || [], pending: d.pending || [], log: d.log || [], notes: d.notes || [] };
   } catch {
     return empty;
   }
@@ -404,7 +406,16 @@ export async function handleSmsWebhook(request, env, ctx = null) {
     savedHit.item.uses = (savedHit.item.uses || 0) + 1;
   }
 
-  // 2) Built-in FAQ
+  // 2) Prices/info taken from the owner's pictures
+  if (!reply) {
+    const nh = matchNotes(incoming, data.notes);
+    if (nh) {
+      reply = nh;
+      source = 'price-pic';
+    }
+  }
+
+  // 3) Built-in FAQ
   if (!reply) {
     const hit = matchFaq(incoming, faq);
     if (hit) {
@@ -413,16 +424,16 @@ export async function handleSmsWebhook(request, env, ctx = null) {
     }
   }
 
-  // 3) OpenAI (answers only when sure; otherwise returns NEED_OWNER)
+  // 4) OpenAI (answers only when sure; otherwise returns NEED_OWNER)
   if (!reply) {
-    const ai = await askOpenAI(incoming, env, faq, data.faq);
+    const ai = await askOpenAI(incoming, env, faq, data.faq, data.notes);
     if (ai && !ai.toUpperCase().includes(NEED_OWNER)) {
       reply = ai;
       source = 'ai';
     }
   }
 
-  // 4) Could not answer -> save as pending + notify the owner
+  // 5) Could not answer -> save as pending + notify the owner
   if (!reply) {
     escalated = true;
     source = 'pending';
@@ -466,6 +477,7 @@ export async function handleSmsAdmin(path, method, body, env) {
     const d = await loadSmsData(env);
     return ok({
       faq: d.faq,
+      notes: d.notes,
       pending: d.pending,
       log: d.log,
       config: {
@@ -569,7 +581,125 @@ export async function handleSmsAdmin(path, method, body, env) {
     return ok({ smsSent, saved });
   }
 
+  // ---- Price-list pictures: AI reads the picture, owner checks the text, then saves ----
+  if (path === '/api/sms/price-image' && method === 'POST') {
+    const imageDataUrl = String(body.imageDataUrl || '');
+    if (!/^data:image\/(jpeg|png|webp);base64,/.test(imageDataUrl)) return fail('Please upload a JPG/PNG/WEBP picture');
+    if (imageDataUrl.length > 3_500_000) return fail('Picture is too large (max ~2.5 MB)');
+    if (!env.OPENAI_API_KEY) return fail('OPENAI_API_KEY is not set, so pictures cannot be read yet.', 503);
+    try {
+      const text = await extractTextFromImage(imageDataUrl, env);
+      if (!text) return fail('Could not read any text/prices from this picture. Try a clearer picture.', 422);
+      return ok({ text });
+    } catch (err) {
+      return fail(err?.message || 'Picture reading failed', 502);
+    }
+  }
+
+  if (path === '/api/sms/notes' && method === 'POST') {
+    const text = String(body.text || '').trim();
+    if (!text) return fail('Price text is required');
+    const d = await loadSmsData(env);
+    const note = {
+      id: newId('n'),
+      label: String(body.label || 'Price list').trim().slice(0, 80) || 'Price list',
+      text: text.slice(0, 4000),
+      createdAt: new Date().toISOString()
+    };
+    d.notes.unshift(note);
+    d.notes = d.notes.slice(0, 30);
+    await saveSmsData(env, d);
+    return ok({ note });
+  }
+
+  const noteMatch = path.match(/^\/api\/sms\/notes\/([^/]+)$/);
+  if (noteMatch && (method === 'PUT' || method === 'DELETE')) {
+    const d = await loadSmsData(env);
+    const idx = d.notes.findIndex((n) => n.id === noteMatch[1]);
+    if (idx < 0) return fail('Price list not found', 404);
+    if (method === 'DELETE') {
+      d.notes.splice(idx, 1);
+    } else {
+      if (body.label !== undefined) d.notes[idx].label = String(body.label).trim().slice(0, 80);
+      if (body.text !== undefined) {
+        const t = String(body.text).trim();
+        if (!t) return fail('Price text is required');
+        d.notes[idx].text = t.slice(0, 4000);
+      }
+    }
+    await saveSmsData(env, d);
+    return ok();
+  }
+
   return null;
+}
+
+// Reads prices/text from a picture with OpenAI vision (exact text only, no guessing)
+async function extractTextFromImage(imageDataUrl, env) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25000);
+  try {
+    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.OPENAI_API_KEY}` },
+      body: JSON.stringify({
+        model: env.OPENAI_VISION_MODEL || 'gpt-4o-mini',
+        temperature: 0,
+        max_tokens: 900,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You read shop price lists/pictures. Extract EVERY item name and its price exactly as written in the picture (keep Bangla or English as written, keep numbers and currency exactly). Output plain text, one per line, format: "Item - Price". Include any notes like size/copies/conditions on the same line. Do NOT guess or invent anything that is not visible. If there is no readable text, output exactly: NO_TEXT'
+          },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Extract all items and prices from this picture.' },
+              { type: 'image_url', image_url: { url: imageDataUrl, detail: 'high' } }
+            ]
+          }
+        ]
+      })
+    });
+    if (!res.ok) throw new Error(`OpenAI could not read the picture (${res.status})`);
+    const data = await res.json();
+    const text = data?.choices?.[0]?.message?.content?.trim() || '';
+    return !text || text.includes('NO_TEXT') ? '' : text;
+  } catch (err) {
+    if (err?.name === 'AbortError') throw new Error('Reading the picture took too long. Please try again.');
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Answers price questions straight from the owner's verified price-list text (no AI needed)
+const PRICE_WORDS = ['price', 'rate', 'cost', 'charge', 'fee', 'koto', 'kotto', 'dam', 'taka', 'দাম', 'কত', 'টাকা', 'রেট', 'চার্জ', 'ফি', 'মূল্য'];
+const STOP = new Set(['the', 'is', 'are', 'a', 'an', 'of', 'for', 'what', 'how', 'much', 'does', 'do', 'you', 'your', 'er', 'ta', 'te', 'ki', 'kto', 'আপনার', 'এর', 'কি', 'কী', 'আমার', 'please', 'plz', 'tell', 'me', 'to', 'in', 'and', 'with', 'hobe', 'lagbe', 'লাগবে', 'হবে', ...PRICE_WORDS]);
+
+export function matchNotes(message, notes) {
+  if (!notes?.length) return null;
+  const text = normalize(message);
+  if (!PRICE_WORDS.some((w) => text.includes(normalize(w)))) return null;
+  const msgTokens = [...tokens(message)].filter((t) => !STOP.has(t));
+  if (!msgTokens.length) return null;
+
+  const scored = [];
+  for (const n of notes) {
+    for (const line of String(n.text).split('\n').map((l) => l.trim()).filter(Boolean)) {
+      const lineNorm = normalize(line);
+      const hits = msgTokens.filter((t) => lineNorm.includes(t)).length;
+      if (hits > 0 && /\d/.test(line)) scored.push({ line, hits });
+    }
+  }
+  if (!scored.length) return null;
+  scored.sort((a, b) => b.hits - a.hits);
+  const top = scored[0].hits;
+  if (top < Math.min(2, msgTokens.length)) return null; // need real overlap, otherwise let AI / owner handle it
+  const lines = [...new Set(scored.filter((s) => s.hits === top).map((s) => s.line))].slice(0, 4);
+  return lines.join('\n').slice(0, 320);
 }
 
 function parseKeywords(v) {

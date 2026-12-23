@@ -3,6 +3,7 @@ import { API } from '../services/api.js';
 
 const SOURCE_LABEL = {
   saved: { text: 'Saved answer', color: '#047857' },
+  'price-pic': { text: 'Price picture', color: '#0f766e' },
   builtin: { text: 'Built-in', color: '#2563eb' },
   ai: { text: 'AI', color: '#7c3aed' },
   pending: { text: 'Asked owner', color: '#d97706' },
@@ -18,7 +19,11 @@ function timeAgo(iso) {
 }
 
 export default function SmsAutoReplyView({ showToast, onPendingChange }) {
-  const [tab, setTab] = useState('pending'); // pending | saved | log
+  const [tab, setTab] = useState('pending'); // pending | prices | saved | log
+  const [priceDraft, setPriceDraft] = useState(null); // { label, text, preview }
+  const [reading, setReading] = useState(false);
+  const [editingNote, setEditingNote] = useState(null);
+  const priceFileRef = React.useRef(null);
   const [data, setData] = useState({ faq: [], pending: [], log: [], config: {} });
   const [loading, setLoading] = useState(true);
   const [drafts, setDrafts] = useState({}); // pending id -> { answer, keywords, save, sendSms }
@@ -94,6 +99,61 @@ export default function SmsAutoReplyView({ showToast, onPendingChange }) {
     try { await API.deleteSmsFaq(f.id); await load(); } catch (err) { alert(err.message); }
   };
 
+  // Shrinks the picture (max 1600px, JPEG) so it uploads fast, then AI reads the prices
+  const handlePriceFile = async (file) => {
+    if (!file) return;
+    if (!file.type.startsWith('image/')) return showToast('Please choose a picture (JPG/PNG).');
+    setReading(true);
+    try {
+      const url = URL.createObjectURL(file);
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Could not open this picture'));
+        el.src = url;
+      });
+      const scale = Math.min(1, 1600 / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * scale);
+      c.height = Math.round(img.height * scale);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      const dataUrl = c.toDataURL('image/jpeg', 0.85);
+      const res = await API.readSmsPriceImage(dataUrl);
+      setPriceDraft({ label: file.name.replace(/\.[^.]+$/, '').slice(0, 60) || 'Price list', text: res.text, preview: dataUrl });
+      showToast('Picture read! Please check the prices below, then Save.');
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setReading(false);
+      if (priceFileRef.current) priceFileRef.current.value = '';
+    }
+  };
+
+  const savePriceDraft = async () => {
+    if (!priceDraft?.text.trim()) return showToast('Price text is empty.');
+    try {
+      await API.addSmsNote({ label: priceDraft.label, text: priceDraft.text });
+      setPriceDraft(null);
+      showToast('Saved! Customers asking this price will now get it by SMS.');
+      await load();
+    } catch (err) { alert(err.message); }
+  };
+
+  const saveNoteEdit = async () => {
+    try {
+      await API.updateSmsNote(editingNote.id, { label: editingNote.label, text: editingNote.text });
+      setEditingNote(null);
+      showToast('Updated!');
+      await load();
+    } catch (err) { alert(err.message); }
+  };
+
+  const delNote = async (n) => {
+    if (!window.confirm('Delete this price list?')) return;
+    try { await API.deleteSmsNote(n.id); await load(); } catch (err) { alert(err.message); }
+  };
+
   const cfg = data.config || {};
   const tabBtn = (id, label, count) => (
     <button
@@ -131,6 +191,7 @@ export default function SmsAutoReplyView({ showToast, onPendingChange }) {
 
       <div style={{ display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
         {tabBtn('pending', 'Questions waiting for you', open.length)}
+        {tabBtn('prices', 'Price pictures', (data.notes || []).length)}
         {tabBtn('saved', 'Saved answers', data.faq.length)}
         {tabBtn('log', 'Recent messages', 0)}
       </div>
@@ -198,6 +259,71 @@ export default function SmsAutoReplyView({ showToast, onPendingChange }) {
                 ))}
               </>
             )}
+          </div>
+        </div>
+      )}
+
+      {tab === 'prices' && (
+        <div className="panel">
+          <div className="panel-body">
+            <div style={{ border: '1px dashed #0f766e', borderRadius: 10, padding: 14, marginBottom: 16, background: '#f0fdfa' }}>
+              <div style={{ fontWeight: 700, marginBottom: 6 }}>Upload a price picture</div>
+              <div style={{ fontSize: 12.5, color: '#475569', marginBottom: 10 }}>
+                Upload a photo/screenshot of your price list. AI reads the item names &amp; prices. You check the text, then save. After that, when a customer asks the price by SMS, the exact price is sent back as text.
+              </div>
+              <input
+                ref={priceFileRef}
+                type="file"
+                accept="image/*"
+                style={{ display: 'none' }}
+                onChange={(e) => handlePriceFile(e.target.files?.[0])}
+              />
+              <button className="btn btn-primary btn-sm" disabled={reading} onClick={() => priceFileRef.current?.click()}>
+                <i className={`fa-solid ${reading ? 'fa-spinner fa-spin' : 'fa-image'}`}></i> {reading ? 'Reading picture...' : 'Choose Picture'}
+              </button>
+
+              {priceDraft && (
+                <div style={{ marginTop: 14, display: 'flex', gap: 14, flexWrap: 'wrap' }}>
+                  <img src={priceDraft.preview} alt="Price list" style={{ maxWidth: 200, maxHeight: 260, borderRadius: 8, border: '1px solid #cbd5e1', objectFit: 'contain' }} />
+                  <div style={{ flex: 1, minWidth: 240 }}>
+                    <input className="form-control" value={priceDraft.label} onChange={(e) => setPriceDraft({ ...priceDraft, label: e.target.value })} placeholder="Name (e.g. Photo price list)" />
+                    <div style={{ fontSize: 12, color: '#b45309', margin: '8px 0 4px' }}>
+                      Check every price carefully (one per line: Item - Price). Fix anything the AI read wrongly.
+                    </div>
+                    <textarea className="form-control" rows={9} value={priceDraft.text} onChange={(e) => setPriceDraft({ ...priceDraft, text: e.target.value })} />
+                    <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                      <button className="btn btn-primary btn-sm" onClick={savePriceDraft}><i className="fa-solid fa-check"></i> Save Prices</button>
+                      <button className="btn btn-outline btn-sm" onClick={() => setPriceDraft(null)}>Cancel</button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {(data.notes || []).length === 0 && <div style={{ color: '#64748b', textAlign: 'center', padding: 12 }}>No price pictures saved yet.</div>}
+            {(data.notes || []).map((n) => (
+              <div key={n.id} style={{ borderBottom: '1px solid #f1f5f9', padding: '10px 0' }}>
+                {editingNote?.id === n.id ? (
+                  <>
+                    <input className="form-control" value={editingNote.label} onChange={(e) => setEditingNote({ ...editingNote, label: e.target.value })} />
+                    <textarea className="form-control" style={{ marginTop: 6 }} rows={8} value={editingNote.text} onChange={(e) => setEditingNote({ ...editingNote, text: e.target.value })} />
+                    <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                      <button className="btn btn-primary btn-sm" onClick={saveNoteEdit}>Save</button>
+                      <button className="btn btn-outline btn-sm" onClick={() => setEditingNote(null)}>Cancel</button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div style={{ fontWeight: 700 }}><i className="fa-solid fa-tags" style={{ color: '#0f766e' }}></i> {n.label}</div>
+                    <pre style={{ whiteSpace: 'pre-wrap', margin: '6px 0', fontFamily: 'inherit', fontSize: 13, color: '#334155' }}>{n.text}</pre>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button className="btn btn-outline btn-sm" onClick={() => setEditingNote({ ...n })}>Edit prices</button>
+                      <button className="btn btn-outline btn-sm" style={{ color: '#dc2626', borderColor: '#dc2626' }} onClick={() => delNote(n)}>Delete</button>
+                    </div>
+                  </>
+                )}
+              </div>
+            ))}
           </div>
         </div>
       )}
