@@ -14,6 +14,7 @@ import StaffView from './components/StaffView.jsx';
 import NidCardMakerView from './components/NidCardMakerView.jsx';
 import PhotoMakerView from './components/PhotoMakerView.jsx';
 import MobilePhotoUploadPage from './components/MobilePhotoUploadPage.jsx';
+import SmsAutoReplyView from './components/SmsAutoReplyView.jsx';
 
 const ACTIVE_VIEW_KEY = 'govfill_active_view';
 const USER_CACHE_KEY = 'govfill_user_cache';
@@ -45,7 +46,7 @@ const PDF_PARSER_VIEWS = {
   }
 };
 
-const VALID_VIEWS = ['view-dashboard', ...Object.keys(PDF_PARSER_VIEWS), 'view-nid-maker', 'view-photomaker', 'view-customers', 'view-keys', 'view-staff'];
+const VALID_VIEWS = ['view-dashboard', ...Object.keys(PDF_PARSER_VIEWS), 'view-nid-maker', 'view-photomaker', 'view-sms', 'view-customers', 'view-keys', 'view-staff'];
 
 function readCachedUser() {
   try {
@@ -76,6 +77,8 @@ export default function App() {
     return target;
   });
   const [toastMsg, setToastMsg] = useState('');
+  const [smsPending, setSmsPending] = useState(0);
+  const lastSmsPendingRef = React.useRef(null);
 
   const [customerModalOpen, setCustomerModalOpen] = useState(false);
   const [modalCustomerId, setModalCustomerId] = useState('');
@@ -142,6 +145,29 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, [currentUser]);
 
+  // Notify the owner when a customer SMS needs a manual answer (checks every 30s)
+  useEffect(() => {
+    if (!currentUser) return undefined;
+    let stopped = false;
+    const check = async () => {
+      try {
+        const res = await API.getSmsPendingCount();
+        if (stopped) return;
+        const n = res.count || 0;
+        if (lastSmsPendingRef.current !== null && n > lastSmsPendingRef.current) {
+          showToast(`📩 ${n - lastSmsPendingRef.current} new customer SMS question(s) need your answer!`);
+          try { new Notification('New customer SMS question', { body: 'Open SMS Auto-Reply to answer.' }); } catch { /* no permission */ }
+        }
+        lastSmsPendingRef.current = n;
+        setSmsPending(n);
+      } catch { /* silent */ }
+    };
+    if (typeof Notification !== 'undefined' && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
+    check();
+    const t = setInterval(check, 30000);
+    return () => { stopped = true; clearInterval(t); };
+  }, [currentUser, showToast]);
+
   const handleLoginSuccess = (user) => {
     setCurrentUser(user);
     localStorage.setItem(USER_CACHE_KEY, JSON.stringify(user));
@@ -199,6 +225,7 @@ export default function App() {
         onSwitchView={switchView}
         currentUser={currentUser}
         onLogout={handleLogout}
+        smsPending={smsPending}
       />
 
       <main className="main-body">
@@ -251,6 +278,13 @@ export default function App() {
 
         {activeView === 'view-photomaker' && (
           <PhotoMakerView showToast={showToast} />
+        )}
+
+        {activeView === 'view-sms' && (
+          <SmsAutoReplyView
+            showToast={showToast}
+            onPendingChange={(n) => { lastSmsPendingRef.current = n; setSmsPending(n); }}
+          />
         )}
 
         {activeView === 'view-customers' && (

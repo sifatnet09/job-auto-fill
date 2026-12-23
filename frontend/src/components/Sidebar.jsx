@@ -1,6 +1,6 @@
 import React from 'react';
 
-export default function Sidebar({ activeView, onSwitchView, currentUser, onLogout }) {
+export default function Sidebar({ activeView, onSwitchView, currentUser, onLogout, smsPending = 0 }) {
   const navItems = [
     { id: 'view-dashboard', icon: 'fa-solid fa-gauge', label: 'Dashboard' },
     { id: 'view-parse', icon: 'fa-solid fa-file-pdf', label: 'All Job Pdf' },
@@ -9,6 +9,7 @@ export default function Sidebar({ activeView, onSwitchView, currentUser, onLogou
     { id: 'view-air-force-job', icon: 'fa-solid fa-jet-fighter', label: 'Air Force Job' },
     { id: 'view-nid-maker', icon: 'fa-solid fa-id-card', label: 'NID Card Maker' },
     { id: 'view-photomaker', icon: 'fa-solid fa-camera-retro', label: 'Photomaker' },
+    { id: 'view-sms', icon: 'fa-solid fa-comment-sms', label: 'SMS Auto-Reply', badge: smsPending },
     { id: 'view-customers', icon: 'fa-solid fa-users', label: 'Customer Profiles' },
     { id: 'view-keys', icon: 'fa-solid fa-key', label: 'Developer API Keys' }
   ];
@@ -39,6 +40,11 @@ export default function Sidebar({ activeView, onSwitchView, currentUser, onLogou
             onClick={() => onSwitchView(item.id)}
           >
             <i className={item.icon}></i> <span>{item.label}</span>
+            {item.badge > 0 && (
+              <span style={{ marginLeft: 'auto', background: '#dc2626', color: '#fff', borderRadius: 999, fontSize: 11, fontWeight: 700, padding: '1px 7px', minWidth: 18, textAlign: 'center' }}>
+                {item.badge}
+              </span>
+            )}
           </button>
         ))}
       </nav>

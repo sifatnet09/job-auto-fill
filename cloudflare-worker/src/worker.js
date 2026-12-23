@@ -6,7 +6,7 @@ import { CloudStore } from './store.js';
 import { signJwt, verifyJwt } from './crypto.js';
 import { ImageValidator } from './imageValidator.js';
 import { extractProfileFromPdf } from './pdfExtractor.js';
-import { handleSmsWebhook } from './smsAutoReply.js';
+import { handleSmsWebhook, handleSmsAdmin } from './smsAutoReply.js';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -84,7 +84,17 @@ export default {
 
       // ==================== 1b. SMS AUTO-REPLY (Twilio webhook -> FAQ -> OpenAI) ====================
       if (path === '/api/sms/webhook' && method === 'POST') {
-        return handleSmsWebhook(request, env);
+        return handleSmsWebhook(request, env, ctx);
+      }
+
+      // SMS dashboard API (saved answers, pending questions) — login required
+      if (path.startsWith('/api/sms/') && path !== '/api/sms/webhook') {
+        const decoded = await requireAuth(request, env);
+        if (!decoded) return json({ success: false, message: 'Unauthorized' }, 401);
+        const body = method === 'GET' || method === 'DELETE' ? {} : await readJson(request);
+        const out = await handleSmsAdmin(path, method, body, env);
+        if (out) return json(out.data, out.status);
+        return json({ success: false, message: 'Not found' }, 404);
       }
 
       // ==================== 2. R2 MEDIA & FILE STREAMING ====================

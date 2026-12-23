@@ -148,6 +148,34 @@ export const API = {
     return this.request('/api/dashboard/stats');
   },
 
+  getSmsData() {
+    return this.request('/api/sms/data');
+  },
+
+  getSmsPendingCount() {
+    return this.request('/api/sms/pending-count');
+  },
+
+  addSmsFaq(payload) {
+    return this.request('/api/sms/faq', { method: 'POST', body: JSON.stringify(payload) });
+  },
+
+  updateSmsFaq(id, payload) {
+    return this.request(`/api/sms/faq/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) });
+  },
+
+  deleteSmsFaq(id) {
+    return this.request(`/api/sms/faq/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  answerSmsPending(id, payload) {
+    return this.request(`/api/sms/pending/${encodeURIComponent(id)}/answer`, { method: 'POST', body: JSON.stringify(payload) });
+  },
+
+  dismissSmsPending(id) {
+    return this.request(`/api/sms/pending/${encodeURIComponent(id)}/dismiss`, { method: 'POST', body: JSON.stringify({}) });
+  },
+
   pollPhotoMakerSession(token) {
     return this.request(`/api/photomaker/session/${encodeURIComponent(token)}`);
   },
