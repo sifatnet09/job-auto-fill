@@ -148,50 +148,6 @@ export const API = {
     return this.request('/api/dashboard/stats');
   },
 
-  getSmsData() {
-    return this.request('/api/sms/data');
-  },
-
-  getSmsPendingCount() {
-    return this.request('/api/sms/pending-count');
-  },
-
-  readSmsPriceImage(imageDataUrl) {
-    return this.request('/api/sms/price-image', { method: 'POST', body: JSON.stringify({ imageDataUrl }) });
-  },
-
-  addSmsNote(payload) {
-    return this.request('/api/sms/notes', { method: 'POST', body: JSON.stringify(payload) });
-  },
-
-  updateSmsNote(id, payload) {
-    return this.request(`/api/sms/notes/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) });
-  },
-
-  deleteSmsNote(id) {
-    return this.request(`/api/sms/notes/${encodeURIComponent(id)}`, { method: 'DELETE' });
-  },
-
-  addSmsFaq(payload) {
-    return this.request('/api/sms/faq', { method: 'POST', body: JSON.stringify(payload) });
-  },
-
-  updateSmsFaq(id, payload) {
-    return this.request(`/api/sms/faq/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) });
-  },
-
-  deleteSmsFaq(id) {
-    return this.request(`/api/sms/faq/${encodeURIComponent(id)}`, { method: 'DELETE' });
-  },
-
-  answerSmsPending(id, payload) {
-    return this.request(`/api/sms/pending/${encodeURIComponent(id)}/answer`, { method: 'POST', body: JSON.stringify(payload) });
-  },
-
-  dismissSmsPending(id) {
-    return this.request(`/api/sms/pending/${encodeURIComponent(id)}/dismiss`, { method: 'POST', body: JSON.stringify({}) });
-  },
-
   pollPhotoMakerSession(token) {
     return this.request(`/api/photomaker/session/${encodeURIComponent(token)}`);
   },
