@@ -6,6 +6,7 @@ import { CloudStore } from './store.js';
 import { signJwt, verifyJwt } from './crypto.js';
 import { ImageValidator } from './imageValidator.js';
 import { extractProfileFromPdf } from './pdfExtractor.js';
+import { handleSmsWebhook } from './smsAutoReply.js';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -79,6 +80,11 @@ export default {
           limits,
           time: new Date().toISOString()
         });
+      }
+
+      // ==================== 1b. SMS AUTO-REPLY (Twilio webhook -> FAQ -> OpenAI) ====================
+      if (path === '/api/sms/webhook' && method === 'POST') {
+        return handleSmsWebhook(request, env);
       }
 
       // ==================== 2. R2 MEDIA & FILE STREAMING ====================
